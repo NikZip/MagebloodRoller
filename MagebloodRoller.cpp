@@ -45,13 +45,34 @@ Belt inspect(const Item& i, const PluginSDK::ItemMods& mods) {
     return b;
 }
 
+bool possibleStorage(const PluginSDK::Inventory& inv,const char* label) {
+    int id=inv.InventoryId;
+    if (id==1 || PluginSDK::IsGuildStashInventory(inv) || PluginSDK::IsMerchantTabInventoryId(id) ||
+        id==PSDK_INVENTORY_ID_NPC_SHOP || id==PSDK_INVENTORY_ID_RITUAL_SHOP) return false;
+    std::string_view name=label?label:"";
+    for (auto prefix:{"MainInventory","BodyArmour","Weapon","Offhand","Helm","Amulet","Ring","Gloves",
+                     "Boots","Belt","Flask","Cursor","Trinket","Charm","Guild","Ritual","Merchant","Trade","Vendor","Shop"})
+        if (name.starts_with(prefix)) return false;
+    return true;
+}
+
+bool hasPosition(const PluginSDK::Inventory& inv,const Item& i) {
+    if (i.ScreenValid) return i.ScreenW>0 && i.ScreenH>0 && i.ScreenX>=0 && i.ScreenY>=0;
+    return inv.Grid.Valid && inv.Grid.CellSize>0 && i.SlotX>=0 && i.SlotX<inv.TotalBoxesX &&
+           i.SlotY>=0 && i.SlotY<inv.TotalBoxesY;
+}
+
+bool divine(const Item& i) {
+    return i.Address && i.StackCount>0 && (i.Path=="Metadata/Items/Currency/CurrencyModValues" ||
+           i.BaseTypeName=="Divine Orb" || i.BaseTypeName=="Божественная сфера");
+}
+
 Wallet wallet(Snapshot snap) {
     Wallet w;
     w.snap=std::move(snap);
     for (auto& i:w.snap.Value.Items) {
-        if (i.BaseTypeName!="Divine Orb" && i.BaseTypeName!="Божественная сфера") continue;
-        if (!i.Address || i.StackCount<=0) continue;
-        if (!w.total) w.stack=i;
+        if (!divine(i)) continue;
+        if (hasPosition(w.snap.Value,i) && (!w.stack.Address || i.ScreenValid && !w.stack.ScreenValid)) w.stack=i;
         w.total+=i.StackCount;
     }
     return w;
@@ -136,7 +157,9 @@ class Roller final : public PluginSDK::Plugin {
     struct Timing { int hover, select, poll; };
     static constexpr Timing timing[]={{80,100,33},{40,50,24},{25,35,16}};
     bool ownsShift=false;
-    int stackCount=0, orbX=0, orbY=0;
+    int stashId=-1;
+    std::string stashHint;
+    bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
     static bool shiftEvent(bool down) {
         INPUT event{};
         event.type=INPUT_KEYBOARD;
@@ -216,27 +239,40 @@ class Roller final : public PluginSDK::Plugin {
         status="Закройте меню и вернитесь в игру. F9 — отмена";
     }
     void start() {
-        spent=completed=planned=0; finished.clear(); reviewing=false; backpack=0; next=0; lockedTab=-1; status="Ожидание свежего снимка";
+        spent=completed=planned=0; finished.clear(); reviewing=false; backpack=0; next=0; lockedTab=stashId=-1; status="Ожидание свежего снимка";
         phase=Starting; deadline=GetTickCount64()+4000; stamp=ctx()->Inventory.ReadSnapshot(1).ScanStamp;
         ctx()->Inventory.Scan(-1);
     }
     void refresh() {
         auto& inv=ctx()->Inventory;
         funds[Bag]=wallet(inv.ReadSnapshot(1)); funds[Stash]={}; tab=-1;
-        auto tabs=mode==Bag && phase!=Idle ? PluginSDK::StashTabList{} : ctx()->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
-        if (tabs.Status>=0) for (auto& t:tabs.Tabs) if (t.IsActive==1) tab=t.Index;
-        if (tab>=0) for (auto& v:inv.GetAll()) {
-            auto name=inv.GetName(v.InventoryId);
-            if (!name || !std::string_view(name).starts_with("Stash") || v.InventoryId==PSDK_INVENTORY_ID_GUILD_STASH) continue;
-            auto w=wallet(inv.ReadSnapshot(v.InventoryId));
-            if (!w.snap.Ready) continue;
-            if (phase==Wait && selected==Stash && w.snap.Value.Address==storage) {
-                funds[Stash]=std::move(w);
-                break;
+        stashHint.clear();
+        if (mode!=Bag || phase==Idle) {
+            auto tabs=ctx()->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
+            if (!tabs.IsOpen()) stashHint="Откройте личную валютную вкладку";
+            else {
+                for (auto& t:tabs.Tabs) if (t.IsActive==1) tab=t.Index;
+                if (stashId>=0 && phase!=Idle) {
+                    funds[Stash]=wallet(inv.ReadSnapshot(stashId));
+                } else {
+                    stashHint="На открытой вкладке не найдены Divine Orb";
+                    for (auto& v:inv.GetAll()) {
+                        if (!possibleStorage(v,inv.GetName(v.InventoryId))) continue;
+                        auto w=wallet(inv.ReadSnapshot(v.InventoryId));
+                        if (!w.snap.Ready || !w.total || w.snap.AreaChangeCounter!=funds[Bag].snap.AreaChangeCounter) continue;
+                        if (!w.stack.Address) {
+                            if (!funds[Stash].total) stashHint="Fixer не видит позицию Divine Orb на вкладке";
+                            continue;
+                        }
+                        if (funds[Stash].total) {
+                            funds[Stash]={}; stashHint="Видно несколько источников. Оставьте открытой только валютную вкладку";
+                            break;
+                        }
+                        funds[Stash]=std::move(w);
+                        stashHint.clear();
+                    }
+                }
             }
-            if (!w.total || !w.stack.ScreenValid) continue;
-            if (funds[Stash].total) { funds[Stash]={}; break; }
-            funds[Stash]=std::move(w);
         }
         belts.clear();
         for (auto& i:funds[Bag].snap.Value.Items) {
@@ -262,7 +298,7 @@ class Roller final : public PluginSDK::Plugin {
         if (bag.Value.Address!=backpack) return stop("Рюкзак изменился");
         if (phase==Wait) {
             auto& w=funds[selected];
-            if (selected==Stash && tab!=lockedTab) return stop("Вкладка изменилась");
+            if (selected==Stash && changedTab()) return stop("Вкладка изменилась");
             if (!w.snap.Ready || w.snap.ScanStamp==currencyStamp) return;
             if (w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник изменился");
             auto& current=queue.front();
@@ -280,11 +316,9 @@ class Roller final : public PluginSDK::Plugin {
             phase=Select;
             if (rules.decide(result->values)!=Roll) finishBelt(now);
             if (!queue.empty() && limit>0 && spent>=limit) return stop("Лимит исчерпан");
-            if (queue.empty() || stackCount==1 || !w.total) {
+            if (queue.empty() || !w.total) {
                 if (!releaseShift()) return stop("Не удалось отпустить Shift");
                 next=now+timing[speed].select;
-            } else if (w.stack.StackCount!=stackCount-1 || w.stack.SlotX!=orbX || w.stack.SlotY!=orbY) {
-                return stop("Изменилась выбранная стопка Divine Orb");
             }
             stamp=bag.ScanStamp;
             deadline=now+10000;
@@ -294,10 +328,10 @@ class Roller final : public PluginSDK::Plugin {
         if (b==belts.end() || !b->eligible || rules.decide(b->values)==roller::Unknown) return stop("Цель изменилась или недоступна");
         if (phase==Apply || phase==AimBelt || phase==HoldShift || phase==ChooseOrb) {
             auto& w=funds[selected];
-            if (selected==Stash && tab!=lockedTab) return stop("Вкладка изменилась");
+            if (selected==Stash && changedTab()) return stop("Вкладка изменилась");
             if (!w.snap.Ready || w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник недоступен");
             if (w.snap.ScanStamp==currencyStamp) return;
-            if (w.total!=amount || w.stack.Address!=stack || b->values!=original || bag.Value.ServerRequestCounter!=counter) return stop("Изменение перед применением");
+            if (w.total!=amount || b->values!=original || bag.Value.ServerRequestCounter!=counter) return stop("Изменение перед применением");
         }
         if (rules.decide(b->values)!=Roll) { finishBelt(now); return; }
         auto item=std::ranges::find(bag.Value.Items,b->target.address,&Item::Address);
@@ -307,22 +341,31 @@ class Roller final : public PluginSDK::Plugin {
             int chosen=source(mode,funds[Bag].total,funds[Stash].total,spent,limit);
             if (ownsShift && chosen!=selected) return stop("Источник валюты изменился");
             selected=chosen;
-            if (selected<0) return stop("Нет доступных Divine Orb или исчерпан лимит");
+            if (selected<0) {
+                if (limit>0 && spent>=limit) return stop("Лимит исчерпан");
+                if (mode!=Bag && !stashHint.empty()) return stop(stashHint);
+                return stop("Divine Orb закончились");
+            }
             auto& w=funds[selected];
             POINT from{};
-            if (!w.snap.Ready || !w.snap.Value.Address || w.snap.AreaChangeCounter!=area || !center(window,w.snap,w.stack,from)) return stop("Не видна стопка сфер");
+            if (!w.snap.Ready || !w.snap.Value.Address || w.snap.AreaChangeCounter!=area) return stop("Источник недоступен");
             if (selected==Stash) {
-                if (lockedTab>=0 && tab!=lockedTab) return stop("Вкладка сменилась");
-                lockedTab=tab;
+                if (changedTab() || (stashId>=0 && stashId!=w.snap.Value.InventoryId)) return stop("Вкладка сменилась");
+                if (tab>=0) lockedTab=tab;
+                stashId=w.snap.Value.InventoryId;
             }
-            if (ownsShift && (!shiftActive() || !cursorAt(destination) || storage!=w.snap.Value.Address ||
-                w.total!=amount-1 || w.stack.StackCount!=stackCount-1 || w.stack.SlotX!=orbX || w.stack.SlotY!=orbY))
-                return stop("Позиция курсора или стопка изменилась");
+            if (ownsShift) {
+                if (!shiftActive() || !cursorAt(destination)) return stop("Курсор сдвинулся или Shift отпущен");
+                if (storage!=w.snap.Value.Address || w.total!=amount-1) return stop("Изменился источник или общий запас Divine Orb");
+            } else {
+                if (!w.stack.Address || !center(window,w.snap,w.stack,from)) return stop("Не видна стопка сфер");
+                if (from.x==target.x && from.y==target.y) return stop("Координаты сферы и пояса совпали");
+                origin=from;
+                stack=w.stack.Address;
+            }
             bool samePoint=target.x==destination.x && target.y==destination.y;
-            stackCount=w.stack.StackCount; orbX=w.stack.SlotX; orbY=w.stack.SlotY;
-            stack=w.stack.Address; storage=w.snap.Value.Address; amount=w.total; original=b->values;
-            counter=bag.Value.ServerRequestCounter; destination=target; origin=from;
-            if (from.x==target.x && from.y==target.y) return stop("Координаты сферы и пояса совпали");
+            storage=w.snap.Value.Address; amount=w.total; original=b->values;
+            counter=bag.Value.ServerRequestCounter; destination=target;
             if (ownsShift) {
                 if (!samePoint && !sendMouse(window,target,MouseAction::Hover)) return stop("Не удалось перейти к следующему поясу");
                 phase=Apply; status="Следующий ролл";
@@ -336,7 +379,8 @@ class Roller final : public PluginSDK::Plugin {
             if (phase==ChooseOrb) {
                 auto& w=funds[selected];
                 POINT from{};
-                if (!center(window,w.snap,w.stack,from) || from.x!=origin.x || from.y!=origin.y)
+                auto orb=std::ranges::find(w.snap.Value.Items,stack,&Item::Address);
+                if (orb==w.snap.Value.Items.end() || !divine(*orb) || !center(window,w.snap,*orb,from) || from.x!=origin.x || from.y!=origin.y)
                     return stop("Стопка сфер переместилась");
                 if (!sendMouse(window,origin,MouseAction::Right)) return stop("Не удалось выбрать сферу");
                 phase=HoldShift; status="Выбор Divine Orb";
@@ -423,6 +467,7 @@ public:
         ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
         ImGui::BeginDisabled(phase!=Idle);
         ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала рюкзак)\0");
+        if (mode!=Bag && !stashHint.empty()) ImGui::TextWrapped("%s",stashHint.c_str());
         ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
         ImGui::InputInt("Лимит (0 = без лимита)",&limit);
         ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
@@ -474,4 +519,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.3.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.3.1","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
