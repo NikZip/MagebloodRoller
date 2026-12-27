@@ -2,7 +2,14 @@
 #include "imgui/imgui.h"
 #include "Roll.h"
 #include "plugin_sdk/PluginUi.h"
+#include <cerrno>
+#include <charconv>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <tuple>
 #include <string_view>
 
@@ -10,6 +17,12 @@ namespace {
 using namespace roller;
 using Item = PluginSDK::InventoryItem;
 using Snapshot = PluginSDK::InventorySnapshot;
+struct Sale {
+    std::string date;
+    Legacy combo{};
+    double amount=0;
+    std::string unit;
+};
 struct Target {
     uintptr_t address;
     int x,y;
@@ -76,6 +89,98 @@ Wallet wallet(Snapshot snap) {
         w.total+=i.StackCount;
     }
     return w;
+}
+
+std::string describeValues(const int* values,int count) {
+    std::string text;
+    for (int i=0;i<count;++i) {
+        if (!text.empty()) text+=" / ";
+        auto name=nameOf(values[i]);
+        if (name.empty()) text+="Legacy #"+std::to_string(values[i]);
+        else text+=name;
+    }
+    return text;
+}
+std::string describeLegacy(const Legacy& values) { return describeValues(values.data(),int(values.size())); }
+std::string describeSorted(const Legacy& values) { auto sorted=combination(values); return describeLegacy(sorted); }
+std::string describeCombo(const Combo& combo) { return describeValues(combo.ids.data(),combo.size); }
+
+std::vector<std::string> splitTabs(const std::string& line) {
+    std::vector<std::string> parts;
+    size_t start=0;
+    while (true) {
+        auto pos=line.find('\t',start);
+        if (pos==std::string::npos) { parts.push_back(line.substr(start)); break; }
+        parts.push_back(line.substr(start,pos-start));
+        start=pos+1;
+    }
+    return parts;
+}
+bool parseInteger(const std::string& text,int& value) {
+    if (text.empty()) return false;
+    int parsed=0;
+    auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),parsed);
+    if (ec!=std::errc{} || end!=text.data()+text.size() || parsed<0 || parsed>65535) return false;
+    value=parsed;
+    return true;
+}
+bool parseIdList(const std::string& text,std::vector<int>& ids) {
+    ids.clear();
+    if (text.empty()) return true;
+    if (text.front()==',' || text.back()==',') return false;
+    std::stringstream stream(text);
+    std::string item;
+    while (std::getline(stream,item,',')) {
+        int id=0;
+        if (!parseInteger(item,id)) return false;
+        ids.push_back(id);
+    }
+    return true;
+}
+bool parseLegacyKey(const std::string& text,Legacy& out) {
+    std::vector<int> ids;
+    if (!parseIdList(text,ids) || ids.size()!=4) return false;
+    out=combination(Legacy{ids[0],ids[1],ids[2],ids[3]});
+    return true;
+}
+bool parseAmount(const std::string& text,double& out) {
+    if (text.empty()) return false;
+    char* end=nullptr;
+    errno=0;
+    double parsed=std::strtod(text.c_str(),&end);
+    if (errno || end==text.c_str() || *end || !std::isfinite(parsed) || parsed<=0 || parsed>1e15) return false;
+    out=parsed;
+    return true;
+}
+bool validText(const std::string& text,size_t limit) {
+    if (text.empty() || text.size()>limit) return false;
+    for (unsigned char c:text) if (c<32 || c==127) return false;
+    return true;
+}
+std::string formatAmount(double value) {
+    char buffer[64];
+    std::snprintf(buffer,sizeof(buffer),"%.6f",value);
+    std::string text=buffer;
+    while (!text.empty() && text.back()=='0') text.pop_back();
+    if (!text.empty() && text.back()=='.') text.pop_back();
+    return text.empty()?"0":text;
+}
+std::string priceText(const Sale& sale) { return formatAmount(sale.amount)+" "+sale.unit; }
+std::string todayText() {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    char buffer[32];
+    std::snprintf(buffer,sizeof(buffer),"%02u.%02u.%04u",now.wDay,now.wMonth,now.wYear);
+    return buffer;
+}
+std::string currencyName(int index) {
+    switch (index) {
+        case 0: return "Divine Orb";
+        case 1: return "Exalted Orb";
+        case 2: return "Chaos Orb";
+        case 3: return "Mirror of Kalandra";
+        default: return "Divine Orb";
+    }
 }
 
 bool center(HWND window,const Snapshot& snap,const Item& i,POINT& pt) {
@@ -164,7 +269,114 @@ class Roller final : public PluginSDK::Plugin {
     bool ownsShift=false;
     int stashId=-1;
     std::string stashHint;
+    std::vector<Legacy> marked;
+    std::vector<Sale> sales;
+    bool saleOpen=false, saleError=false;
+    Legacy saleCombo{};
+    double salePrice=0;
+    int saleUnit=0;
+    std::string saleNotice;
+    bool comboOpen=false;
+    std::array<int,4> comboPick{};
+    std::string comboHint;
+    std::string storageError;
     bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
+    std::filesystem::path journalFile() const {
+        auto dir=DirectoryPath();
+        return dir.empty()?dir:dir/L"config"/L"journal.tsv";
+    }
+    void saveJournal() {
+        auto file=journalFile();
+        if (file.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(file.parent_path(),ec);
+        if (ec) { storageError="Не удалось сохранить правила и журнал"; return; }
+        std::ofstream out(file,std::ios::binary|std::ios::trunc);
+        if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
+        auto writeIds=[&](const int* ids,int count) {
+            out<<'\t';
+            for (int i=0;i<count;++i) { if (i) out<<','; out<<ids[i]; }
+        };
+        out<<"MagebloodRoller journal 1\n";
+        out<<"excluded";
+        writeIds(rules.excluded.data(),int(rules.excluded.size()));
+        out<<'\n';
+        for (auto& combo:rules.combinations) {
+            out<<"combo"; writeIds(combo.ids.data(),combo.size); out<<'\n';
+        }
+        for (auto& key:marked) {
+            out<<"mark"; writeIds(key.data(),4); out<<'\n';
+        }
+        out<<std::setprecision(17);
+        for (auto& sale:sales) {
+            out<<"sale\t"<<sale.date; writeIds(sale.combo.data(),4);
+            out<<'\t'<<sale.amount<<'\t'<<sale.unit<<'\n';
+        }
+        if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
+        storageError.clear();
+    }
+    void loadJournal() {
+        auto file=journalFile();
+        if (file.empty()) return;
+        std::ifstream in(file,std::ios::binary);
+        if (!in) return;
+        std::string line;
+        if (!std::getline(in,line)) return;
+        if (!line.empty() && line.back()=='\r') line.pop_back();
+        if (line!="MagebloodRoller journal 1") return;
+        Rules loaded;
+        std::vector<Legacy> loadedMarks;
+        std::vector<Sale> loadedSales;
+        while (std::getline(in,line)) {
+            if (!line.empty() && line.back()=='\r') line.pop_back();
+            auto parts=splitTabs(line);
+            if (parts.empty()) continue;
+            if (parts[0]=="excluded" && parts.size()==2) {
+                std::vector<int> ids;
+                if (!parseIdList(parts[1],ids)) continue;
+                std::sort(ids.begin(),ids.end());
+                ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+                loaded.excluded=std::move(ids);
+            } else if (parts[0]=="combo" && parts.size()==2) {
+                std::vector<int> ids;
+                if (parseIdList(parts[1],ids) && ids.size()>=2 && ids.size()<=4) loaded.addCombination(ids);
+            } else if (parts[0]=="mark" && parts.size()==2) {
+                Legacy key{};
+                if (!parseLegacyKey(parts[1],key)) continue;
+                if (std::find(loadedMarks.begin(),loadedMarks.end(),key)==loadedMarks.end()) loadedMarks.push_back(key);
+            } else if (parts[0]=="sale" && parts.size()==5) {
+                Legacy key{};
+                double amount=0;
+                if (!validText(parts[1],32) || !parseLegacyKey(parts[2],key) || !parseAmount(parts[3],amount) ||
+                    !validText(parts[4],64)) continue;
+                loadedSales.push_back({parts[1],key,amount,parts[4]});
+            }
+        }
+        rules=std::move(loaded);
+        marked=std::move(loadedMarks);
+        sales=std::move(loadedSales);
+    }
+    bool isMarked(const Legacy& key) const {
+        return std::find(marked.begin(),marked.end(),key)!=marked.end();
+    }
+    void setMarked(const Legacy& key,bool on) {
+        auto it=std::find(marked.begin(),marked.end(),key);
+        if (on && it==marked.end()) marked.push_back(key);
+        else if (!on && it!=marked.end()) marked.erase(it);
+        saveJournal();
+    }
+    std::string salesLabel(const Legacy& values) const {
+        auto key=combination(values);
+        int count=0;
+        const Sale* latest=nullptr;
+        for (auto& sale:sales) {
+            if (sale.combo!=key) continue;
+            if (!latest) latest=&sale;
+            ++count;
+        }
+        if (latest) return std::to_string(count)+" × · "+priceText(*latest);
+        return isMarked(key)?"Продаётся":"+ Отметить";
+    }
     static bool shiftEvent(bool down) {
         INPUT event{};
         event.type=INPUT_KEYBOARD;
@@ -186,16 +398,6 @@ class Roller final : public PluginSDK::Plugin {
     std::string status;
     int available() const {
         return (mode==Stash?0:funds[Bag].total)+(mode==Bag?0:funds[Stash].total);
-    }
-    static std::string describe(const Legacy& values) {
-        std::string text;
-        for (auto v:values) {
-            if (!text.empty()) text+=" / ";
-            auto name=nameOf(v);
-            if (name.empty()) text+="Legacy #"+std::to_string(v);
-            else text+=name;
-        }
-        return text;
     }
     void scanBatch(Snapshot& bag,uint64_t now) {
         std::vector<Target> candidates;
@@ -422,6 +624,7 @@ public:
         auto file=DirectoryPath()/L"config"/L"roller.ini";
         int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());
         if (key>=VK_MBUTTON && key<=0xfe && key!=VK_F9 && !(key>=VK_LSHIFT && key<=VK_RMENU)) startKey=key;
+        loadJournal();
     }
     void SaveSettings() override {
         if (DirectoryPath().empty()) return;
@@ -473,12 +676,15 @@ public:
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        const bool idle=phase==Idle;
+        const ImVec4 red(1.0f,0.62f,0.56f,1.0f), green(0.56f,0.85f,0.70f,1.0f);
         ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
-        ImGui::BeginDisabled(phase!=Idle);
+        ImGui::BeginDisabled(!idle);
         ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала валютная вкладка)\0");
         if (mode!=Bag && !stashHint.empty()) ImGui::TextWrapped("%s",stashHint.c_str());
         ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
         ImGui::InputInt("Лимит (0 = без лимита)",&limit);
+        if (limit<0) limit=0;
         ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
         int key=startKey;
         if (PluginUi::HotkeyCapture("##startKey",&key,"Нажмите и выберите клавишу",false)) {
@@ -492,35 +698,222 @@ public:
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Стоп (F9)")) stop("Остановлено");
-        if (phase==Idle) ImGui::TextWrapped("%s","После старта закройте меню Fixer и оставьте рюкзак открытым.");
+        if (phase==Idle) ImGui::TextDisabled("После старта закройте меню Fixer и оставьте рюкзак открытым.");
         if (phase==Countdown) ImGui::Text("До запуска: %d с",int((deadline-(std::min)(deadline,uint64_t(GetTickCount64()))+999)/1000));
         if (!status.empty()) ImGui::TextWrapped("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
-        ImGui::Separator();
+
+        int toRoll=0, toKeep=0;
         for (auto& b:belts) {
-            auto r=rules.decide(b.values);
-            std::string label=!b.readable?"Чтение":!b.eligible?"Пропуск":r==roller::Unknown?"Нет данных":r==Exception?"Исключение":r==Keep?"Готов":"Ролл";
-            ImGui::TextWrapped("Ряд %d, столбец %d — %s  %s",b.target.y+1,b.target.x+1,label.c_str(),
-                b.eligible && r!=roller::Unknown?describe(b.values).c_str():"");
+            if (!b.readable || !b.eligible) continue;
+            auto result=rules.decide(b.values);
+            if (result==Roll) ++toRoll;
+            else if (result==Keep) ++toKeep;
         }
-        if (ImGui::CollapsingHeader("Исключения для комбинаций")) {
-            ImGui::BeginDisabled(phase!=Idle);
-            ImGui::TextWrapped("Сохранить точный набор из четырёх Legacy на время сеанса. Порядок не важен, повторы учитываются. По умолчанию исключений нет.");
-            int id=0;
-            for (auto& b:belts) if (b.eligible && rules.decide(b.values)==Roll) {
-                ImGui::PushID(++id);
-                if (ImGui::Button("Оставлять")) rules.allow(b.values);
-                ImGui::SameLine(); ImGui::TextUnformatted(describe(b.values).c_str());
+        ImGui::TextDisabled("Mageblood в рюкзаке: %d",int(belts.size()));
+        ImGui::SameLine();
+        ImGui::TextColored(red,"Роллить: %d",toRoll);
+        ImGui::SameLine();
+        ImGui::TextColored(green,"Оставить: %d",toKeep);
+
+        if (ImGui::CollapsingHeader("Исключить из результата",ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::BeginDisabled(!idle);
+            ImGui::TextDisabled("Пояс переролливается, если на нём есть отмеченный Legacy или все Legacy из сочетания.");
+            for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
+                auto entry=knownLegacy[i];
+                bool checked=rules.isExcluded(entry.id);
+                std::string label(entry.name);
+                if (i && i%3!=0) ImGui::SameLine();
+                if (ImGui::Checkbox(label.c_str(),&checked)) {
+                    rules.toggle(entry.id);
+                    saveJournal();
+                }
+            }
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Нежелательные сочетания");
+            ImGui::SameLine();
+            ImGui::TextDisabled("(%d)",int(rules.combinations.size()));
+            ImGui::SameLine();
+            if (ImGui::Button("+ Исключить сочетание")) {
+                comboPick={0,0,0,0}; comboHint.clear(); comboOpen=true;
+            }
+            if (comboOpen) {
+                ImGui::PushID("comboEditor");
+                for (int slot=0;slot<4;++slot) {
+                    ImGui::PushID(slot);
+                    ImGui::SetNextItemWidth(120.0f);
+                    int pick=comboPick[slot];
+                    std::string preview=pick?std::string(knownLegacy[pick-1].name):"Любой";
+                    if (ImGui::BeginCombo("##pick",preview.c_str())) {
+                        if (ImGui::Selectable("Любой",pick==0)) comboPick[slot]=0;
+                        for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) {
+                            std::string name(knownLegacy[j].name);
+                            if (ImGui::Selectable(name.c_str(),pick==j+1)) comboPick[slot]=j+1;
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::PopID();
+                    if (slot<3) ImGui::SameLine();
+                }
+                if (ImGui::Button("Исключить")) {
+                    std::vector<int> ids;
+                    for (int pick:comboPick) if (pick) ids.push_back(knownLegacy[pick-1].id);
+                    if (ids.size()<2) comboHint="Выберите минимум два Legacy";
+                    else if (!rules.addCombination(ids)) comboHint="Такое сочетание уже добавлено";
+                    else { comboOpen=false; comboHint.clear(); saveJournal(); }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Отмена")) { comboOpen=false; comboHint.clear(); }
+                if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
                 ImGui::PopID();
             }
-            for (auto it=rules.exceptions.begin(); it!=rules.exceptions.end();) {
-                ImGui::PushID(++id);
-                bool remove=ImGui::Button("Убрать");
-                ImGui::SameLine(); ImGui::TextUnformatted(describe(*it).c_str());
+            if (rules.combinations.empty()) ImGui::TextDisabled("Пока нет");
+            int removeCombo=-1;
+            ImGui::PushID("comboList");
+            for (int i=0;i<int(rules.combinations.size());++i) {
+                ImGui::PushID(i);
+                if (ImGui::Button("Убрать")) removeCombo=i;
+                ImGui::SameLine();
+                ImGui::TextUnformatted(describeCombo(rules.combinations[i]).c_str());
                 ImGui::PopID();
-                if (remove) it=rules.exceptions.erase(it); else ++it;
+            }
+            ImGui::PopID();
+            if (removeCombo>=0) {
+                rules.combinations.erase(rules.combinations.begin()+removeCombo);
+                saveJournal();
             }
             ImGui::EndDisabled();
         }
+
+        ImGui::Separator();
+        std::string beltsHeader="Рюкзак · "+std::to_string(belts.size())+" Mageblood";
+        if (ImGui::CollapsingHeader(beltsHeader.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::BeginDisabled(!idle);
+            if (belts.empty()) ImGui::TextDisabled("Mageblood не найден в рюкзаке");
+            else if (ImGui::BeginTable("beltsTable",5,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Слот",ImGuiTableColumnFlags_WidthFixed,42.0f);
+                ImGui::TableSetupColumn("Legacy",ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Решение",ImGuiTableColumnFlags_WidthFixed,82.0f);
+                ImGui::TableSetupColumn("Продажи",ImGuiTableColumnFlags_WidthFixed,180.0f);
+                ImGui::TableSetupColumn("",ImGuiTableColumnFlags_WidthFixed,105.0f);
+                ImGui::TableHeadersRow();
+                for (int idx=0;idx<int(belts.size());++idx) {
+                    auto& belt=belts[idx];
+                    auto result=belt.readable && belt.eligible?rules.decide(belt.values):roller::Unknown;
+                    ImGui::PushID(idx);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("#%02d",idx+1);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ряд %d, столбец %d",belt.target.y+1,belt.target.x+1);
+                    ImGui::TableSetColumnIndex(1);
+                    if (belt.eligible && result!=roller::Unknown) {
+                        ImGui::PushStyleColor(ImGuiCol_Text,result==Roll?red:green);
+                        ImGui::TextUnformatted(describeLegacy(belt.values).c_str());
+                        ImGui::PopStyleColor();
+                    } else ImGui::TextDisabled("%s",!belt.readable?"Чтение":!belt.eligible?"Пропуск":"Нет данных");
+                    ImGui::TableSetColumnIndex(2);
+                    if (belt.eligible && result!=roller::Unknown) {
+                        if (result==Roll) ImGui::TextColored(red,"Роллить");
+                        else ImGui::TextColored(green,"Оставить");
+                    } else ImGui::TextDisabled("—");
+                    ImGui::TableSetColumnIndex(3);
+                    if (belt.eligible && result!=roller::Unknown) {
+                        auto label=salesLabel(belt.values);
+                        if (ImGui::Button(label.c_str())) {
+                            saleCombo=combination(belt.values);
+                            salePrice=0; saleNotice.clear(); saleError=false; saleOpen=true;
+                        }
+                    } else ImGui::TextDisabled("—");
+                    ImGui::TableSetColumnIndex(4);
+                    if (belt.eligible && result!=roller::Unknown && ImGui::Button("Исключить…")) {
+                        for (int slot=0;slot<4;++slot) {
+                            comboPick[slot]=0;
+                            for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j)
+                                if (belt.values[slot]==knownLegacy[j].id) comboPick[slot]=j+1;
+                        }
+                        comboHint.clear(); comboOpen=true;
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndDisabled();
+        }
+
+        if (saleOpen) {
+            ImGui::Separator();
+            ImGui::TextUnformatted("Продажи для комбинации:");
+            ImGui::SameLine();
+            ImGui::TextColored(green,"%s",describeSorted(saleCombo).c_str());
+            ImGui::BeginDisabled(!idle);
+            bool nowMarked=isMarked(saleCombo);
+            if (ImGui::Checkbox("Продаётся",&nowMarked)) setMarked(saleCombo,nowMarked);
+            ImGui::SameLine();
+            ImGui::TextDisabled("Личная отметка, не считается сделкой");
+            ImGui::SetNextItemWidth(130.0f);
+            ImGui::InputDouble("Цена",&salePrice,0.0,0.0,"%.6f");
+            ImGui::SameLine();
+            constexpr const char* units="Divine Orb\0Exalted Orb\0Chaos Orb\0Mirror of Kalandra\0";
+            ImGui::SetNextItemWidth(170.0f);
+            ImGui::Combo("Валюта",&saleUnit,units);
+            if (ImGui::Button("Записать продажу")) {
+                if (!(std::isfinite(salePrice) && salePrice>0 && salePrice<=1e15)) {
+                    saleNotice="Укажите цену больше нуля"; saleError=true;
+                } else {
+                    Sale sale{todayText(),saleCombo,salePrice,currencyName(saleUnit)};
+                    sales.insert(sales.begin(),sale);
+                    salePrice=0; saleNotice="Продажа записана: "+priceText(sale); saleError=false;
+                    saveJournal();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Закрыть")) saleOpen=false;
+            if (!saleNotice.empty()) ImGui::TextColored(saleError?red:green,"%s",saleNotice.c_str());
+            ImGui::EndDisabled();
+        }
+
+        if (ImGui::CollapsingHeader("Журнал продаж")) {
+            ImGui::TextDisabled("Только для справки. Отметки и цены не меняют очередь ролла.");
+            ImGui::Text("Сделок: %d · отметок: %d",int(sales.size()),int(marked.size()));
+            if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
+            ImGui::BeginDisabled(!idle);
+            int removeSale=-1;
+            ImGui::PushID("salesList");
+            for (int i=0;i<int(sales.size());++i) {
+                ImGui::PushID(i);
+                auto& sale=sales[i];
+                ImGui::BulletText("%s  %s — %s",sale.date.c_str(),describeSorted(sale.combo).c_str(),priceText(sale).c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Удалить")) removeSale=i;
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+            if (removeSale>=0) {
+                sales.erase(sales.begin()+removeSale);
+                saveJournal();
+            }
+            int removeMark=-1, openSaleMark=-1;
+            ImGui::PushID("marksList");
+            for (int i=0;i<int(marked.size());++i) {
+                ImGui::PushID(i);
+                ImGui::BulletText("%s — Продаётся",describeSorted(marked[i]).c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Продан за…")) openSaleMark=i;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Снять отметку")) removeMark=i;
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+            if (openSaleMark>=0) {
+                saleCombo=marked[openSaleMark]; saleOpen=true;
+                salePrice=0; saleNotice.clear(); saleError=false;
+            }
+            if (removeMark>=0) {
+                marked.erase(marked.begin()+removeMark);
+                saveJournal();
+            }
+            ImGui::EndDisabled();
+        } else if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
+
         if (ImGui::CollapsingHeader("Технические данные"))
             for (auto& b:belts) ImGui::TextWrapped("%s",b.raw.c_str());
     }
@@ -528,4 +921,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.3.2","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.4.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")

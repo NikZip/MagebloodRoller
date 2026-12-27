@@ -6,34 +6,71 @@
 
 namespace roller {
 using Legacy = std::array<int,4>;
-enum Result { Unknown, Keep, Roll, Exception };
+enum Result { Unknown, Keep, Roll };
 enum Source { Bag, Stash, Both };
 struct LegacyName { int id; std::string_view name; };
-inline constexpr LegacyName unwanted[]={{9,"Ruby"},{10,"Sapphire"},{14,"Topaz"}};
+inline constexpr LegacyName knownLegacy[]={
+    {3,"Bismuth"},{5,"Gold"},{9,"Ruby"},{10,"Sapphire"},{13,"Sulphur"},{14,"Topaz"}};
 constexpr std::string_view nameOf(int id) {
-    for (auto entry:unwanted) if (entry.id==id) return entry.name;
-    switch (id) {
-        case 3: return "Bismuth";
-        case 5: return "Gold";
-        case 13: return "Sulphur";
-        default: return {};
+    for (auto entry:knownLegacy) if (entry.id==id) return entry.name;
+    return {};
+}
+constexpr Legacy combination(const Legacy& values) {
+    auto result=values;
+    std::sort(result.begin(),result.end());
+    return result;
+}
+struct Combo {
+    std::array<int,4> ids{-1,-1,-1,-1};
+    int size=0;
+    constexpr bool valid() const {
+        if (size<2 || size>4) return false;
+        for (int i=0;i<size;++i) if (ids[i]<0) return false;
+        return true;
     }
-}
-constexpr Legacy combination(Legacy values) {
-    std::sort(values.begin(),values.end());
-    return values;
-}
+    constexpr bool operator==(const Combo&) const=default;
+};
 struct Rules {
-    std::vector<Legacy> exceptions;
+    std::vector<int> excluded{9,10,14};
+    std::vector<Combo> combinations;
+    constexpr bool isExcluded(int id) const {
+        return std::find(excluded.begin(),excluded.end(),id)!=excluded.end();
+    }
+    constexpr void toggle(int id) {
+        auto it=std::find(excluded.begin(),excluded.end(),id);
+        if (it==excluded.end()) excluded.push_back(id);
+        else excluded.erase(it);
+    }
+    constexpr bool containsAll(const Legacy& values,const Combo& combo) const {
+        if (!combo.valid()) return false;
+        std::array<bool,4> used{};
+        for (int i=0;i<combo.size;++i) {
+            bool found=false;
+            for (int j=0;j<4;++j)
+                if (!used[j] && values[j]==combo.ids[i]) { used[j]=true; found=true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
     constexpr Result decide(const Legacy& values) const {
         if ((std::ranges::min)(values)<0) return Unknown;
-        if (std::ranges::find(exceptions,combination(values))!=exceptions.end()) return Exception;
-        for (auto entry:unwanted)
-            if (std::ranges::find(values,entry.id)!=values.end()) return Roll;
+        for (int id:excluded)
+            if (std::find(values.begin(),values.end(),id)!=values.end()) return Roll;
+        for (auto& combo:combinations) if (containsAll(values,combo)) return Roll;
         return Keep;
     }
-    constexpr void allow(const Legacy& values) {
-        if (decide(values)==Roll) exceptions.push_back(combination(values));
+    constexpr bool addCombination(const std::vector<int>& input) {
+        if (input.size()<2 || input.size()>4) return false;
+        for (int id:input) if (id<0 || id>65535) return false;
+        auto sorted=input;
+        std::sort(sorted.begin(),sorted.end());
+        Combo combo;
+        combo.size=int(sorted.size());
+        for (int i=0;i<combo.size;++i) combo.ids[i]=sorted[i];
+        if (!combo.valid()) return false;
+        if (std::find(combinations.begin(),combinations.end(),combo)!=combinations.end()) return false;
+        combinations.push_back(combo);
+        return true;
     }
 };
 constexpr int source(int mode,int bag,int stash,int spent,int limit) {
@@ -62,10 +99,17 @@ static_assert([] {
     Rules rules;
     if (rules.decide({10,3,14,13})!=Roll || rules.decide({5,9,10,3})!=Roll ||
         rules.decide({5,3,13,3})!=Keep || rules.decide({-1,9,10,14})!=Unknown) return false;
-    rules.allow({9,5,5,3});
-    rules.allow({5,9,3,5});
-    return rules.exceptions.size()==1 && rules.decide({3,5,9,5})==Exception &&
-        rules.decide({9,3,3,5})==Roll && rules.decide({5,3,10,5})==Roll && rules.decide({5,3,14,5})==Roll;
+    rules.toggle(9);
+    rules.toggle(10);
+    rules.toggle(14);
+    if (rules.decide({10,3,14,13})!=Keep) return false;
+    if (!rules.addCombination({13,13}) || rules.addCombination({13,13}) || rules.addCombination({5})) return false;
+    if (rules.decide({5,13,13,3})!=Roll || rules.decide({3,13,13,5})!=Roll ||
+        rules.decide({13,13,13,13})!=Roll || rules.decide({5,13,3,5})!=Keep) return false;
+    if (!rules.addCombination({3,5,9,13}) || rules.decide({9,5,13,3})!=Roll ||
+        rules.decide({9,5,13,14})!=Keep) return false;
+    rules.toggle(9);
+    return rules.decide({9,5,13,14})==Roll && rules.decide({3,5,13,14})==Keep;
 }());
 static_assert(source(Bag,0,1,0,0)==-1 && source(Stash,1,2,0,1)==Stash);
 static_assert(source(Both,1,1,1,0)==Stash && source(Both,1,0,1,0)==Bag && source(Both,0,1,1,0)==Stash);
