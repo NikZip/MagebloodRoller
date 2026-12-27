@@ -709,7 +709,7 @@ public:
         wchar_t league[256]{};
         GetPrivateProfileStringW(L"Roller",L"TradeLeague",L"",league,256,file.c_str());
         market.select(winrt::to_string(league));
-        if (!market.task.valid()) market.budget.load(file.parent_path()/L"trade-budget.dat");
+        if (!market.task.valid()) market.store.load(file.parent_path()/L"trade-budget.dat");
         proxyMode=GetPrivateProfileIntW(L"Roller",L"ProxyMode",0,file.c_str());
         wchar_t proxies[514]{};
         GetPrivateProfileStringW(L"Roller",L"TradeProxy",L"",proxies,514,file.c_str());
@@ -821,8 +821,8 @@ public:
                 if (proxyMode) {
                     ImGui::InputText("Прокси",proxyText,sizeof(proxyText));
                     ImGui::TextWrapped("Через запятую. SOCKS5: host:port, HTTP: http://host:port. Без паролей.");
-                    if (proxyMode==2) ImGui::TextWrapped("Сначала системный маршрут. При сетевой ошибке переходим на следующий.");
-                    if (proxyMode==3) ImGui::TextWrapped("Системный маршрут и прокси по очереди. Один пояс — один маршрут.");
+                    if (proxyMode==2) ImGui::TextWrapped("Системный, затем прокси по очереди. Как только у маршрута заканчивается бюджет или возникает ошибка — переходим на следующий; освободившийся ранний маршрут снова приоритетен.");
+                    if (proxyMode==3) ImGui::TextWrapped("Системный маршрут и прокси по очереди, переключение после каждого успеха. Выжженный маршрут пропускается.");
                 }
                 if (pricing::routes(proxyMode,proxyText)) {
                     if (ImGui::Button("Применить подключение")) {
@@ -831,6 +831,7 @@ public:
                     }
                 } else ImGui::TextWrapped("Проверьте адрес и порт (1–65535)");
                 auto tick=GetTickCount64();
+                auto t=pricing::Budget::now();
                 for (size_t i=0;i<market.pool.size();++i) {
                     const auto& h=market.health[i];
                     const auto& route=market.pool[i];
@@ -839,16 +840,17 @@ public:
                     else if (h.retryAt) info="Готов к повтору";
                     if (market.task.valid() && !market.changed && market.cursor==i) info="Запрос";
                     if (h.checked) info+=" · "+std::to_string(h.elapsed)+" мс";
+                    if (const auto* b=market.store.find(route)) {
+                        info+=" · "+std::to_string(b->used(t,300))+"/20 за 5 мин, "+std::to_string(b->used(t,21600))+"/450 за 6 ч";
+                        auto end=b->until(t);
+                        if (end>t) info+=" · пауза "+std::to_string((end-t)/60)+":"+std::to_string((end-t)%60);
+                    }
                     ImGui::TextWrapped("%s%s: %s",i==market.cursor?"> ":"",route.empty()?"Системный":route.c_str(),info.c_str());
                 }
                 ImGui::TreePop();
             }
-            auto t=pricing::Budget::now();
-            auto end=market.budget.until(t);
-            ImGui::TextDisabled("Поиски плагина: %u/20 за 5 мин, %u/450 за 6 ч",market.budget.used(t,300),market.budget.used(t,21600));
-            if (market.budget.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
+            if (market.store.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
             if (market.pool.empty()) ImGui::TextWrapped("Поиск выключен: проверьте настройки подключения");
-            else if (end>t) ImGui::TextWrapped("%s: пауза %llu:%02llu",market.error.empty()?"Бюджет трейда":market.error.c_str(),(end-t)/60,(end-t)%60);
             else if (!market.error.empty()) ImGui::TextWrapped("%s. Повтор автоматически.",market.error.c_str());
             else ImGui::TextDisabled("... — поиск, xxx — нет цены в Divine");
         }
@@ -1113,4 +1115,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","POE2Fixer Plugin","0.5.3","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","POE2Fixer Plugin","0.5.4","Nik","Automated rerolls with budget controls.")

@@ -51,7 +51,7 @@ struct Reply {
     std::optional<double> amount;
     std::string error;
     unsigned delay=4000;
-    bool offline=false;
+    bool offline=false,rate=false;
     uint64_t elapsed=0;
 };
 }
@@ -61,7 +61,7 @@ struct Client {
     std::string proxy;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
-    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.5.3 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.5.4 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
     Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
@@ -160,19 +160,23 @@ struct Market {
     Filter pending{};
     std::future<Reply> task;
     uint64_t next=0;
-    Budget budget;
+    BudgetStore store;
     int mode=0;
     std::string addresses;
     Routes pool{""};
     struct Health { uint64_t elapsed=0,retryAt=0; bool checked=false,success=false; };
     std::vector<Health> health{Health{}};
     size_t cursor=0;
-    bool available(uint64_t now) {
+    size_t pick(uint64_t now) {
+        size_t start=mode==3?cursor:0;
+        auto t=Budget::now();
         for (size_t i=0;i<pool.size();++i) {
-            if (health[cursor].retryAt<=now) return true;
-            cursor=(cursor+1)%pool.size();
+            size_t idx=(start+i)%pool.size();
+            if (health[idx].retryAt>now) continue;
+            if (store.get(pool[idx]).until(t)) continue;
+            return idx;
         }
-        return false;
+        return pool.size();
     }
     bool changed=false;
     void configure(int value,std::string text) {
@@ -190,17 +194,14 @@ struct Market {
         auto r=task.get();
         if (!changed && !pool.empty()) {
             health[cursor]={r.elapsed,r.offline?now+30000:0,true,r.error.empty()};
-            if (r.offline || (r.error.empty() && mode==3 && !pendingLeague.empty())) {
+            if (r.rate) health[cursor].retryAt=(std::max)(health[cursor].retryAt,now+r.delay+1000);
+            if (r.offline && r.delay==30000 && pick(now)<pool.size()) r.delay=4000;
+            if (r.offline || r.rate || (r.error.empty() && mode==3 && !pendingLeague.empty()))
                 cursor=(cursor+1)%pool.size();
-                if (available(now) && r.offline && r.delay==30000) r.delay=4000;
-            }
         }
         changed=false;
-        next=now+r.delay;error=r.error;
-        if (r.delay>4000) {
-            budget.pause=Budget::now()+(r.delay+999)/1000;
-            budget.save();
-        }
+        next=now+(r.offline||r.rate?4000:r.delay);error=r.error;
+        if (r.rate) store.save();
         if (!error.empty()) return;
         if (pendingLeague.empty()) {
             leagues=std::move(r.leagues);
@@ -230,7 +231,10 @@ struct Market {
     }
     template<class Belts> void update(const Belts& belts,const roller::Rules& rules,uint64_t now) {
         finish(now);
-        if (task.valid() || now<next || budget.until(Budget::now()) || !available(now)) return;
+        if (task.valid() || now<next) return;
+        auto selected=pick(now);
+        if (selected==pool.size()) return;
+        cursor=selected;
         std::erase_if(cache,[&](auto& q){return q.expires<=now;});
         pendingLeague=leagues.empty()?"":league;
         if (!pendingLeague.empty()) {
@@ -246,8 +250,8 @@ struct Market {
                 if (found) break;
             }
             if (!found) return;
-            budget.reserve();
-            budget.save();
+            store.get(pool[cursor]).reserve();
+            store.save();
         }
         try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pool[cursor]);}
         catch (...) {error="Не удалось запустить поиск";next=now+30000;}

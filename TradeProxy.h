@@ -37,6 +37,7 @@ inline std::optional<Routes> routes(int mode,std::string_view text) {
 }
 inline void checkStatus(Reply& r,unsigned code,unsigned retry) {
     if (code==200) return;
+    if (code==429) r.rate=true;
     r.delay=(std::max)({r.delay,code==429 && !retry?1800000u:code==429?60000u:30000u,(std::min)(retry,86400u)*1000u});
     throw std::runtime_error("Трейд: HTTP "+std::to_string(code));
 }
@@ -55,7 +56,7 @@ inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std:
     if (!count || count>=MAX_PATH) throw std::runtime_error("Не найдена системная папка Windows");
     auto exe=std::wstring(folder)+L"\\curl.exe";
     auto cmd=L"\""+exe+L"\" -q -s -i --suppress-connect-headers --connect-timeout 5 --max-time 12 --noproxy \"\" --proxy "+
-        std::wstring(proxy.begin(),proxy.end())+L" -A \"POE2FixerPlugin/0.5.3\" -H \"Accept: application/json\" ";
+        std::wstring(proxy.begin(),proxy.end())+L" -A \"POE2FixerPlugin/0.5.4\" -H \"Accept: application/json\" ";
     if (!body.empty()) {
         cmd+=L"-H \"Content-Type: application/json\" --data-binary \"";
         for (auto c:body) {if (c=='"') cmd+=L'\\';cmd+=c;}
