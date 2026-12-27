@@ -38,8 +38,8 @@ struct Rules {
 };
 constexpr int source(int mode,int bag,int stash,int spent,int limit) {
     if (limit<0 || (limit && spent>=limit)) return -1;
-    if (mode!=Stash && bag>0) return Bag;
     if (mode!=Bag && stash>0) return Stash;
+    if (mode!=Stash && bag>0) return Bag;
     return -1;
 }
 struct RollReceipt {
@@ -68,7 +68,7 @@ static_assert([] {
         rules.decide({9,3,3,5})==Roll && rules.decide({5,3,10,5})==Roll && rules.decide({5,3,14,5})==Roll;
 }());
 static_assert(source(Bag,0,1,0,0)==-1 && source(Stash,1,2,0,1)==Stash);
-static_assert(source(Both,1,1,1,0)==Bag && source(Both,0,1,1,0)==Stash);
+static_assert(source(Both,1,1,1,0)==Stash && source(Both,1,0,1,0)==Bag && source(Both,0,1,1,0)==Stash);
 static_assert(source(Both,1,1,2,2)==-1);
 static_assert([] {
     RollReceipt receipt;

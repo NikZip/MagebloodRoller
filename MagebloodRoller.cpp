@@ -95,10 +95,15 @@ bool center(HWND window,const Snapshot& snap,const Item& i,POINT& pt) {
 constexpr LONG absoluteAxis(LONG pixel,int origin,int size) {
     auto offset=int64_t(pixel)-origin;
     if (size<2 || offset<0 || offset>=size) return -1;
-    return LONG((offset*65535+(size-1)/2)/(size-1));
+    return LONG((offset*65536+32768)/size);
 }
-static_assert(absoluteAxis(-1920,-1920,3840)==0 && absoluteAxis(1919,-1920,3840)==65535);
+static_assert(absoluteAxis(-1920,-1920,3840)==8 && absoluteAxis(1919,-1920,3840)==65527);
 static_assert(absoluteAxis(0,-1920,3840)==32776 && absoluteAxis(1920,-1920,3840)==-1);
+static_assert([] {
+    for (int x=-1080;x<2560;++x)
+        if (absoluteAxis(x,-1080,3640)*3640/65536-1080!=x) return false;
+    return true;
+}());
 static_assert(absoluteAxis(0,0,1)==-1);
 
 constexpr INPUT mouseEvent(LONG x,LONG y,DWORD button) {
@@ -112,7 +117,7 @@ constexpr INPUT mouseEvent(LONG x,LONG y,DWORD button) {
 
 bool cursorAt(POINT p) {
     POINT current{};
-    return GetCursorPos(&current) && current.x==p.x && current.y==p.y;
+    return GetCursorPos(&current) && std::abs(current.x-p.x)<=1 && std::abs(current.y-p.y)<=1;
 }
 
 enum class MouseAction { Hover, Right, Left };
@@ -146,14 +151,14 @@ class Roller final : public PluginSDK::Plugin {
     std::vector<Target> preview;
     bool reviewing=false;
     bool startHeld=false;
-    int mode=Bag, limit=0, spent=0, selected=-1, tab=-1, lockedTab=-1;
+    int mode=Both, limit=0, spent=0, selected=-1, tab=-1, lockedTab=-1;
     uintptr_t backpack=0;
     RollReceipt receipt;
     uint64_t next=0, deadline=0, area=0, stamp=0, currencyStamp=0;
     int counter=0, amount=0;
     uintptr_t stack=0, storage=0;
     POINT origin{}, destination{};
-    int speed=1;
+    int speed=2;
     struct Timing { int hover, select, poll; };
     static constexpr Timing timing[]={{80,100,33},{40,50,24},{25,35,16}};
     bool ownsShift=false;
@@ -382,7 +387,12 @@ class Roller final : public PluginSDK::Plugin {
                 auto orb=std::ranges::find(w.snap.Value.Items,stack,&Item::Address);
                 if (orb==w.snap.Value.Items.end() || !divine(*orb) || !center(window,w.snap,*orb,from) || from.x!=origin.x || from.y!=origin.y)
                     return stop("Стопка сфер переместилась");
-                if (!sendMouse(window,origin,MouseAction::Right)) return stop("Не удалось выбрать сферу");
+                if (!sendMouse(window,origin,MouseAction::Right)) {
+                    if (GetForegroundWindow()!=window) return stop("ПКМ: игра потеряла фокус");
+                    if (WindowFromPoint(origin)!=window) return stop("ПКМ: сферу перекрывает другое окно");
+                    if (!cursorAt(origin)) return stop("ПКМ не отправлен: курсор сместился со сферы");
+                    return stop("Windows не приняла полный ПКМ. Проверьте курсор");
+                }
                 phase=HoldShift; status="Выбор Divine Orb";
             } else if (phase==HoldShift) {
                 if (!cursorAt(origin) || GetForegroundWindow()!=window || (GetAsyncKeyState(VK_SHIFT)&0x8000) || !shiftEvent(true))
@@ -463,10 +473,9 @@ public:
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-        ImGui::TextWrapped("Роллим только пояса с Ruby, Sapphire или Topaz. Остальные не трогаем.");
         ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
         ImGui::BeginDisabled(phase!=Idle);
-        ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала рюкзак)\0");
+        ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала валютная вкладка)\0");
         if (mode!=Bag && !stashHint.empty()) ImGui::TextWrapped("%s",stashHint.c_str());
         ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
         ImGui::InputInt("Лимит (0 = без лимита)",&limit);
@@ -519,4 +528,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.3.1","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.3.2","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
