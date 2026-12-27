@@ -1113,4 +1113,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.3","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","POE2Fixer Plugin","0.5.3","Nik","Automated rerolls with budget controls.")
