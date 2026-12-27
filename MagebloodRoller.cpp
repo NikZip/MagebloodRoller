@@ -258,13 +258,13 @@ class Roller final : public PluginSDK::Plugin {
     pricing::Market market;
     char proxyText[512]{};
     int proxyMode=0;
-    std::string priceLabel(const Belt& belt,uint64_t now) const {
-        if (!belt.eligible || !belt.readable || rules.decide(belt.values)!=Keep) return "—";
-        auto filter=pricing::filterFor(belt.values,belt.effect);
+    std::string priceLabel(const Belt& belt,uint64_t now,bool exact) const {
+        if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) return "—";
+        auto filter=pricing::filterFor(belt.values,belt.effect,exact);
         if (!filter) return "xxx";
         auto quote=market.find(*filter,now);
         if (!quote) return market.error.empty()?"...":"xxx";
-        return quote->amount?formatAmount(*quote->amount)+" div":"xxx";
+        return quote->amount?formatAmount(*quote->amount):"xxx";
     }
     void drawPrices(uint64_t now) const {
         const auto& snap=funds[Bag].snap;
@@ -272,18 +272,21 @@ class Roller final : public PluginSDK::Plugin {
         if (!snap.Ready || !grid.Valid || grid.CellSize<1) return;
         auto draw=ctx()->Game.IsMenuVisible()?ImGui::GetBackgroundDrawList():ImGui::GetForegroundDrawList();
         for (const auto& belt:belts) {
-            if (!belt.eligible || !belt.readable || rules.decide(belt.values)!=Keep) continue;
+            if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) continue;
             auto it=std::ranges::find(snap.Value.Items,belt.target.address,&Item::Address);
             if (it==snap.Value.Items.end()) continue;
             float x=it->ScreenValid?it->ScreenX:grid.GridScreenX+it->SlotX*grid.CellSize;
             float y=it->ScreenValid?it->ScreenY:grid.GridScreenY+it->SlotY*grid.CellSize;
             float w=it->ScreenValid?it->ScreenW:it->Width*grid.CellSize;
-            auto text=priceLabel(belt,now);
-            auto size=ImGui::CalcTextSize(text.c_str());
-            if (!(w>0 && x>=0 && y>=0)) continue;
-            ImVec2 pos{x+(w-size.x)*0.5f,y+2};
-            draw->AddRectFilled({pos.x-3,pos.y-1},{pos.x+size.x+3,pos.y+size.y+1},IM_COL32(0,0,0,190),2);
-            draw->AddText(pos,IM_COL32(255,230,155,255),text.c_str());
+            if (!(w>12 && x>=0 && y>=0)) continue;
+            for (bool exact:{false,true}) {
+                auto text=priceLabel(belt,now,exact);
+                auto size=ImGui::CalcTextSize(text.c_str());
+                float scale=(std::min)(1.0f,(w/2-5)/(std::max)(1.0f,size.x));
+                ImVec2 pos{exact?x+w-2-size.x*scale:x+2,y+2};
+                draw->AddRectFilled({pos.x-2,pos.y-1},{pos.x+size.x*scale+2,pos.y+size.y*scale+1},IM_COL32(0,0,0,200),2);
+                draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,exact?IM_COL32(80,255,110,255):IM_COL32(255,225,45,255),text.c_str());
+            }
         }
     }
     int completed=0, planned=0;
@@ -314,6 +317,21 @@ class Roller final : public PluginSDK::Plugin {
     std::string saleNotice;
     bool comboOpen=false;
     std::array<int,4> comboPick{};
+    int comboThrough=50;
+    bool threshold(int& value) {
+        ImGui::SetNextItemWidth(100.0f);
+        std::string label=value==50?"Все %":"До "+std::to_string(value)+"%";
+        bool edited=false;
+        if (ImGui::BeginCombo("##through",label.c_str())) {
+            for (int n=50;n>=25;--n) {
+                auto name=n==50?std::string("Все %"):"До "+std::to_string(n)+"%";
+                if (ImGui::Selectable(name.c_str(),value==n)) {value=n;edited=true;}
+                if (value==n) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        return edited;
+    }
     std::string comboHint;
     std::string storageError;
     bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
@@ -340,10 +358,14 @@ class Roller final : public PluginSDK::Plugin {
         writeIds(rules.excluded.data(),int(rules.excluded.size()));
         out<<'\n';
         for (auto& group:rules.groups) {
-            out<<"group"; writeIds(group.ids.data(),4-group.duplicates); out<<'\n';
+            out<<"group"; writeIds(group.ids.data(),4-group.duplicates);
+            if (group.through!=50) out<<'\t'<<group.through;
+            out<<'\n';
         }
         for (auto& combo:rules.combinations) {
-            out<<"combo"; writeIds(combo.ids.data(),combo.size); out<<'\n';
+            out<<"combo"; writeIds(combo.ids.data(),combo.size);
+            if (combo.through!=50) out<<'\t'<<combo.through;
+            out<<'\n';
         }
         for (auto& key:marked) {
             out<<"mark"; writeIds(key.data(),4); out<<'\n';
@@ -377,13 +399,16 @@ class Roller final : public PluginSDK::Plugin {
             if (!line.empty() && line.back()=='\r') line.pop_back();
             auto parts=splitTabs(line);
             if (parts.empty()) continue;
+            int through=50;
+            if ((parts[0]=="group" || parts[0]=="combo") && parts.size()==3 &&
+                (!parseInteger(parts[2],through) || through<25 || through>50)) continue;
             if (parts[0]=="excluded" && parts.size()==2) {
                 std::vector<int> ids;
                 if (!parseIdList(parts[1],ids)) continue;
                 std::sort(ids.begin(),ids.end());
                 ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
                 loaded.excluded=std::move(ids);
-            } else if (parts[0]=="group" && parts.size()==2) {
+            } else if (parts[0]=="group" && (parts.size()==2 || parts.size()==3)) {
                 std::vector<int> ids;
                 if (!parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) continue;
                 std::sort(ids.begin(),ids.end());
@@ -391,10 +416,10 @@ class Roller final : public PluginSDK::Plugin {
                 Legacy values{};
                 values.fill(ids.front());
                 std::copy(ids.begin(),ids.end(),values.begin());
-                loaded.excludeGroup(values);
-            } else if (parts[0]=="combo" && parts.size()==2) {
+                loaded.excludeGroup(values,through);
+            } else if (parts[0]=="combo" && (parts.size()==2 || parts.size()==3)) {
                 std::vector<int> ids;
-                if (parseIdList(parts[1],ids) && ids.size()>=2 && ids.size()<=4) loaded.addCombination(ids);
+                if (parseIdList(parts[1],ids) && ids.size()>=2 && ids.size()<=4) loaded.addCombination(ids,through);
             } else if (parts[0]=="mark" && parts.size()==2) {
                 Legacy key{};
                 if (!parseLegacyKey(parts[1],key)) continue;
@@ -447,6 +472,7 @@ class Roller final : public PluginSDK::Plugin {
         return ownsShift && (GetAsyncKeyState(VK_LSHIFT)&0x8000);
     }
     Legacy original{};
+    int originalEffect=-1;
     std::vector<Target> queue;
     std::vector<Belt> belts;
     Wallet funds[2];
@@ -457,12 +483,12 @@ class Roller final : public PluginSDK::Plugin {
     void scanBatch(Snapshot& bag,uint64_t now) {
         std::vector<Target> candidates;
         for (auto& belt:belts) {
-            if (!belt.readable || (belt.eligible && rules.decide(belt.values)==roller::Unknown)) {
+            if (!belt.readable || (belt.eligible && rules.decide(belt.values,belt.effect)==roller::Unknown)) {
                 reviewing=false;
                 status="Жду данные всех поясов";
                 return;
             }
-            if (belt.eligible && rules.decide(belt.values)==Roll) candidates.push_back(belt.target);
+            if (belt.eligible && rules.decide(belt.values,belt.effect)==Roll) candidates.push_back(belt.target);
         }
         if (!reviewing || preview!=candidates) {
             reviewing=true; preview=candidates; stamp=bag.ScanStamp;
@@ -470,7 +496,7 @@ class Roller final : public PluginSDK::Plugin {
         }
         for (auto& target:finished) {
             auto it=std::ranges::find(belts,target,&Belt::target);
-            if (it==belts.end() || !it->eligible || rules.decide(it->values)==Roll)
+            if (it==belts.end() || !it->eligible || rules.decide(it->values,it->effect)==Roll)
                 return stop("Результат пояса изменился при сверке");
         }
         if (candidates.empty()) return stop(completed?"Все пояса готовы":belts.empty()?"В рюкзаке нет Mageblood":"Нет поясов для ролла");
@@ -567,16 +593,16 @@ class Roller final : public PluginSDK::Plugin {
             auto result=std::ranges::find_if(belts,[&](const Belt& belt) {
                 return belt.target.x==current.x && belt.target.y==current.y;
             });
-            if (result==belts.end() || !result->eligible || rules.decide(result->values)==roller::Unknown) return;
+            if (result==belts.end() || !result->eligible || rules.decide(result->values,result->effect)==roller::Unknown) return;
             if (result->target.address!=current.address && std::ranges::find(bag.Value.Items,current.address,&Item::Address)!=bag.Value.Items.end())
                 return stop("Пояс переместился");
-            bool updated=bag.Value.ServerRequestCounter!=counter || result->values!=original || result->target.address!=current.address;
+            bool updated=bag.Value.ServerRequestCounter!=counter || result->values!=original || result->effect!=originalEffect || result->target.address!=current.address;
             status=w.total==amount?"Жду расход Divine Orb":!updated?"Жду обновление Mageblood":"Сверяю результат";
-            if (!receipt.accept(bag.ScanStamp,result->target.address,result->values,amount,w.total,updated)) return;
+            if (!receipt.accept(bag.ScanStamp,result->target.address,result->values,amount,w.total,updated,result->effect)) return;
             ++spent;
             current=result->target;
             phase=Select;
-            if (rules.decide(result->values)!=Roll) finishBelt(now);
+            if (rules.decide(result->values,result->effect)!=Roll) finishBelt(now);
             if (!queue.empty() && limit>0 && spent>=limit) return stop("Лимит исчерпан");
             if (queue.empty() || !w.total) {
                 if (!releaseShift()) return stop("Не удалось отпустить Shift");
@@ -587,15 +613,15 @@ class Roller final : public PluginSDK::Plugin {
             return;
         }
         auto b=std::ranges::find(belts,queue.front(),&Belt::target);
-        if (b==belts.end() || !b->eligible || rules.decide(b->values)==roller::Unknown) return stop("Цель изменилась или недоступна");
+        if (b==belts.end() || !b->eligible || rules.decide(b->values,b->effect)==roller::Unknown) return stop("Цель изменилась или недоступна");
         if (phase==Apply || phase==AimBelt || phase==HoldShift || phase==ChooseOrb) {
             auto& w=funds[selected];
             if (selected==Stash && changedTab()) return stop("Вкладка изменилась");
             if (!w.snap.Ready || w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник недоступен");
             if (w.snap.ScanStamp==currencyStamp) return;
-            if (w.total!=amount || b->values!=original || bag.Value.ServerRequestCounter!=counter) return stop("Изменение перед применением");
+            if (w.total!=amount || b->values!=original || b->effect!=originalEffect || bag.Value.ServerRequestCounter!=counter) return stop("Изменение перед применением");
         }
-        if (rules.decide(b->values)!=Roll) { finishBelt(now); return; }
+        if (rules.decide(b->values,b->effect)!=Roll) { finishBelt(now); return; }
         auto item=std::ranges::find(bag.Value.Items,b->target.address,&Item::Address);
         POINT target{};
         if (item==bag.Value.Items.end() || !center(window,bag,*item,target)) return stop("Пояс не виден");
@@ -626,7 +652,7 @@ class Roller final : public PluginSDK::Plugin {
                 stack=w.stack.Address;
             }
             bool samePoint=target.x==destination.x && target.y==destination.y;
-            storage=w.snap.Value.Address; amount=w.total; original=b->values;
+            storage=w.snap.Value.Address; amount=w.total; original=b->values; originalEffect=b->effect;
             counter=bag.Value.ServerRequestCounter; destination=target;
             if (ownsShift) {
                 if (!samePoint && !sendMouse(window,target,MouseAction::Hover)) return stop("Не удалось перейти к следующему поясу");
@@ -782,6 +808,7 @@ public:
 
         if (ImGui::Checkbox("Показывать цену",&showPrices)) SaveSettings();
         if (showPrices) {
+            ImGui::TextWrapped("Div: слева жёлтым — от эффекта минус 3 п. п. (без дублей — любой), справа зелёным — точный процент.");
             if (!market.leagues.empty() && ImGui::BeginCombo("Лига трейда",market.league.c_str())) {
                 for (auto& league:market.leagues) if (ImGui::Selectable(league.c_str(),league==market.league)) {
                     market.select(league);
@@ -828,7 +855,7 @@ public:
         int toRoll=0, toKeep=0;
         for (auto& b:belts) {
             if (!b.readable || !b.eligible) continue;
-            auto result=rules.decide(b.values);
+            auto result=rules.decide(b.values,b.effect);
             if (result==Roll) ++toRoll;
             else if (result==Keep) ++toKeep;
         }
@@ -840,7 +867,7 @@ public:
 
         if (ImGui::CollapsingHeader("Исключить из результата",ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::BeginDisabled(!idle);
-            ImGui::TextDisabled("Пояс переролливается, если на нём есть отмеченный Legacy или все Legacy из сочетания.");
+            ImGui::TextWrapped("Отмеченные Legacy — всегда. Для групп и сочетаний порог включительный: до 31% — роллить, с 32% — оставить.");
             for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
                 auto entry=knownLegacy[i];
                 bool checked=rules.isExcluded(entry.id);
@@ -856,9 +883,11 @@ public:
             ImGui::PushID("groups");
             int removeGroup=-1;
             for (int i=0;i<int(rules.groups.size());++i) {
-                const auto& group=rules.groups[i];
+                auto& group=rules.groups[i];
                 ImGui::PushID(i);
                 if (ImGui::Button("Убрать")) removeGroup=i;
+                ImGui::SameLine();
+                if (threshold(group.through)) saveJournal();
                 ImGui::SameLine();
                 constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
                 ImGui::TextWrapped("%s · %s",describeValues(group.ids.data(),4-group.duplicates).c_str(),counts[group.duplicates]);
@@ -874,7 +903,7 @@ public:
             ImGui::TextDisabled("(%d)",int(rules.combinations.size()));
             ImGui::SameLine();
             if (ImGui::Button("+ Исключить сочетание")) {
-                comboPick={0,0,0,0}; comboHint.clear(); comboOpen=true;
+                comboPick={0,0,0,0}; comboThrough=50; comboHint.clear(); comboOpen=true;
             }
             if (comboOpen) {
                 ImGui::PushID("comboEditor");
@@ -894,11 +923,13 @@ public:
                     ImGui::PopID();
                     if (slot<3) ImGui::SameLine();
                 }
+                threshold(comboThrough);
+                ImGui::SameLine();
                 if (ImGui::Button("Исключить")) {
                     std::vector<int> ids;
                     for (int pick:comboPick) if (pick) ids.push_back(knownLegacy[pick-1].id);
                     if (ids.size()<2) comboHint="Выберите минимум два Legacy";
-                    else if (!rules.addCombination(ids)) comboHint="Такое сочетание уже добавлено";
+                    else if (!rules.addCombination(ids,comboThrough)) comboHint="Такое сочетание уже добавлено";
                     else { comboOpen=false; comboHint.clear(); saveJournal(); }
                 }
                 ImGui::SameLine();
@@ -912,6 +943,8 @@ public:
             for (int i=0;i<int(rules.combinations.size());++i) {
                 ImGui::PushID(i);
                 if (ImGui::Button("Убрать")) removeCombo=i;
+                ImGui::SameLine();
+                if (threshold(rules.combinations[i].through)) saveJournal();
                 ImGui::SameLine();
                 ImGui::TextUnformatted(describeCombo(rules.combinations[i]).c_str());
                 ImGui::PopID();
@@ -935,11 +968,11 @@ public:
                 ImGui::TableSetupColumn("Решение",ImGuiTableColumnFlags_WidthFixed,82.0f);
                 ImGui::TableSetupColumn("Продажи",ImGuiTableColumnFlags_WidthFixed,180.0f);
                 ImGui::TableSetupColumn("",ImGuiTableColumnFlags_WidthFixed,105.0f);
-                if (showPrices) ImGui::TableSetupColumn("Цена",ImGuiTableColumnFlags_WidthFixed,72.0f);
+                if (showPrices) ImGui::TableSetupColumn("Div",ImGuiTableColumnFlags_WidthFixed,78.0f);
                 ImGui::TableHeadersRow();
                 for (int idx=0;idx<int(belts.size());++idx) {
                     auto& belt=belts[idx];
-                    auto result=belt.readable && belt.eligible?rules.decide(belt.values):roller::Unknown;
+                    auto result=belt.readable && belt.eligible?rules.decide(belt.values,belt.effect):roller::Unknown;
                     ImGui::PushID(idx);
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
@@ -948,7 +981,8 @@ public:
                     ImGui::TableSetColumnIndex(1);
                     if (belt.eligible && result!=roller::Unknown) {
                         ImGui::PushStyleColor(ImGuiCol_Text,result==Roll?red:green);
-                        ImGui::TextUnformatted(describeLegacy(belt.values).c_str());
+                        ImGui::TextWrapped("%s",describeLegacy(belt.values).c_str());
+                        if (belt.effect>=25) ImGui::Text("%d%%",belt.effect);
                         ImGui::PopStyleColor();
                     } else ImGui::TextDisabled("%s",!belt.readable?"Чтение":!belt.eligible?"Пропуск":"Нет данных");
                     ImGui::TableSetColumnIndex(2);
@@ -967,20 +1001,26 @@ public:
                     ImGui::TableSetColumnIndex(4);
                     if (belt.eligible && result!=roller::Unknown) {
                         auto group=groupOf(belt.values);
-                        if (group && std::ranges::find(rules.groups,*group)!=rules.groups.end())
-                            ImGui::TextDisabled("Исключено");
-                        else if (ImGui::Button("Исключать") && rules.excludeGroup(belt.values)) saveJournal();
+                        auto it=std::ranges::find_if(rules.groups,[&](auto& rule){return group && rule==*group;});
+                        if (it!=rules.groups.end()) {
+                            if (threshold(it->through)) saveJournal();
+                        } else if (belt.effect>=25 && belt.effect<=50) {
+                            if (ImGui::Button("Исключать") && rules.excludeGroup(belt.values,belt.effect)) saveJournal();
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Роллить эту группу до %d%% включительно. Порог можно изменить.",belt.effect);
+                        } else ImGui::TextDisabled("Нет %%");
                     }
                     if (showPrices) {
                         ImGui::TableSetColumnIndex(5);
-                        ImGui::TextUnformatted(priceLabel(belt,GetTickCount64()).c_str());
-                        if (ImGui::IsItemHovered()) {
-                            auto filter=pricing::filterFor(belt.values,belt.effect);
-                            if (rules.decide(belt.values)==Roll) ImGui::SetTooltip("Пояс исключён — цена не запрашивается");
-                            else if (filter && belt.eligible && belt.readable) ImGui::SetTooltip("%s\nДубли: %d | Эффект от %d%% | Слоты чармов от %d\nМинимум в Divine Orb",
-                                describeValues(filter->group.ids.data(),4-filter->group.duplicates).c_str(),
-                                filter->group.duplicates,filter->effectMin,filter->charmMin);
-                            else ImGui::SetTooltip("Недостаточно данных о Legacy или усилении");
+                        if (result!=Keep) ImGui::TextDisabled("—");
+                        else for (bool exact:{false,true}) {
+                            auto filter=pricing::filterFor(belt.values,belt.effect,exact);
+                            ImGui::TextColored(exact?ImVec4(0.3f,1,0.43f,1):ImVec4(1,0.88f,0.18f,1),"%s",priceLabel(belt,GetTickCount64(),exact).c_str());
+                            if (ImGui::IsItemHovered()) {
+                                if (filter) ImGui::SetTooltip("%s\nДубли: %d | Эффект %s %d%% | Слоты чармов от %d\nМинимум в Divine Orb",
+                                    describeValues(filter->group.ids.data(),4-filter->group.duplicates).c_str(),
+                                    filter->group.duplicates,exact?"ровно":"от",filter->effectMin,filter->charmMin);
+                                else ImGui::SetTooltip("Недостаточно данных о Legacy или усилении");
+                            }
                         }
                     }
                     ImGui::PopID();
@@ -1072,4 +1112,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.1","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.2","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")

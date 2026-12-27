@@ -22,7 +22,7 @@ using Json=winrt::Windows::Data::Json::JsonObject;
 using Array=winrt::Windows::Data::Json::JsonArray;
 inline std::string tradeBody(const Filter& f) {
     std::string required=R"({"id":"implicit.stat_1416292992","value":{"min":)"+std::to_string(f.charmMin)+"}}";
-    if (f.effectMin) required+=R"(,{"id":"explicit.stat_3874491706","value":{"min":)"+std::to_string(f.effectMin)+"}}";
+    if (f.effectMin) required+=R"(,{"id":"explicit.stat_3874491706","value":{"min":)"+std::to_string(f.effectMin)+(f.exact?",\"max\":"+std::to_string(f.effectMin):"")+"}}";
     std::string count;
     int d=f.group.duplicates;
     for (int id:f.group.ids) {
@@ -61,7 +61,7 @@ struct Client {
     std::string proxy;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
-    Handle session{WinHttpOpen(L"MagebloodRoller/0.5.1 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle session{WinHttpOpen(L"MagebloodRoller/0.5.2 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
     Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
@@ -226,9 +226,12 @@ struct Market {
         if (!pendingLeague.empty()) {
             bool found=false;
             for (auto& b:belts) {
-                if (!b.eligible || !b.readable || rules.decide(b.values)!=roller::Keep) continue;
-                auto f=filterFor(b.values,b.effect);
-                if (f && !find(*f,now)) {pending=*f;found=true;break;}
+                if (!b.eligible || !b.readable || rules.decide(b.values,b.effect)!=roller::Keep) continue;
+                for (bool exact:{false,true}) {
+                    auto f=filterFor(b.values,b.effect,exact);
+                    if (f && !find(*f,now)) {pending=*f;found=true;break;}
+                }
+                if (found) break;
             }
             if (!found) return;
             budget.reserve();
