@@ -698,7 +698,7 @@ class Roller final : public PluginSDK::Plugin {
     }
 public:
     ~Roller() override { releaseShift(); }
-    const char* GetName() const override { return "Mageblood Roller"; }
+    const char* GetName() const override { return "Mageblood Reroller"; }
     void OnEnable(bool) override {
         startHeld=true;
         if (DirectoryPath().empty()) return;
@@ -1115,4 +1115,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","POE2Fixer Plugin","0.5.4","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.5.5","Nik","Automated rerolls with budget controls.")
