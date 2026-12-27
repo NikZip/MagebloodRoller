@@ -69,21 +69,52 @@ bool center(HWND window,const Snapshot& snap,const Item& i,POINT& pt) {
     return ClientToScreen(window,&pt) && WindowFromPoint(pt)==window;
 }
 
-bool click(HWND window,POINT p,bool right) {
-    if (GetForegroundWindow()!=window || !SetCursorPos(p.x,p.y)) return false;
-    POINT now{};
-    if (!GetCursorPos(&now) || now.x!=p.x || now.y!=p.y || WindowFromPoint(p)!=window || GetForegroundWindow()!=window) return false;
-    INPUT events[2]{};
-    events[0].type=events[1].type=INPUT_MOUSE;
-    events[0].mi.dwFlags=right?MOUSEEVENTF_RIGHTDOWN:MOUSEEVENTF_LEFTDOWN;
-    events[1].mi.dwFlags=right?MOUSEEVENTF_RIGHTUP:MOUSEEVENTF_LEFTUP;
+constexpr LONG absoluteAxis(LONG pixel,int origin,int size) {
+    auto offset=int64_t(pixel)-origin;
+    if (size<2 || offset<0 || offset>=size) return -1;
+    return LONG((offset*65535+(size-1)/2)/(size-1));
+}
+static_assert(absoluteAxis(-1920,-1920,3840)==0 && absoluteAxis(1919,-1920,3840)==65535);
+static_assert(absoluteAxis(0,-1920,3840)==32776 && absoluteAxis(1920,-1920,3840)==-1);
+static_assert(absoluteAxis(0,0,1)==-1);
+
+constexpr INPUT mouseEvent(LONG x,LONG y,DWORD button) {
+    INPUT event{};
+    event.type=INPUT_MOUSE;
+    event.mi.dx=x;
+    event.mi.dy=y;
+    event.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK|button;
+    return event;
+}
+
+bool cursorAt(POINT p) {
+    POINT current{};
+    return GetCursorPos(&current) && current.x==p.x && current.y==p.y;
+}
+
+enum class MouseAction { Hover, Right, Left };
+bool sendMouse(HWND window,POINT p,MouseAction action) {
+    LONG x=absoluteAxis(p.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    LONG y=absoluteAxis(p.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    if (x<0 || y<0 || GetForegroundWindow()!=window || WindowFromPoint(p)!=window) return false;
+    if (action==MouseAction::Hover) {
+        auto move=mouseEvent(x,y,0);
+        return SendInput(1,&move,sizeof(INPUT))==1;
+    }
+    if (!cursorAt(p)) return false;
+    bool right=action==MouseAction::Right;
+    INPUT events[]={mouseEvent(x,y,right?MOUSEEVENTF_RIGHTDOWN:MOUSEEVENTF_LEFTDOWN),
+                    mouseEvent(x,y,right?MOUSEEVENTF_RIGHTUP:MOUSEEVENTF_LEFTUP)};
     UINT sent=SendInput(2,events,sizeof(INPUT));
-    if (sent==1) SendInput(1,&events[1],sizeof(INPUT));
+    if (sent==1) {
+        events[1].mi.dwFlags=right?MOUSEEVENTF_RIGHTUP:MOUSEEVENTF_LEFTUP;
+        SendInput(1,&events[1],sizeof(INPUT));
+    }
     return sent==2;
 }
 
 class Roller final : public PluginSDK::Plugin {
-    enum Phase { Idle, Countdown, Starting, Select, Apply, Wait } phase=Idle;
+    enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, AimBelt, Apply, Wait } phase=Idle;
     static constexpr Reject reject{9,10,14};
     int startKey=VK_F8;
     static_assert(decide({10,3,14,13},reject)==Roll);
@@ -94,7 +125,9 @@ class Roller final : public PluginSDK::Plugin {
     uint64_t next=0, deadline=0, area=0, stamp=0, currencyStamp=0;
     int counter=0, amount=0;
     uintptr_t stack=0, storage=0;
-    POINT destination{};
+    POINT origin{}, destination{};
+    int speed=1;
+    static constexpr int delayMs[]={450,250,125};
     Legacy original{};
     std::vector<Target> queue;
     std::vector<Belt> belts;
@@ -120,7 +153,7 @@ class Roller final : public PluginSDK::Plugin {
         return nullptr;
     }
     void stop(std::string why) {
-        if (phase==Apply) why+=". Проверьте курсор: снимите сферу правой кнопкой";
+        if (phase==AimBelt || phase==Apply || phase==Wait) why+=". Проверьте курсор: снимите сферу правой кнопкой";
         phase=Idle; status=why; queue.clear();
     }
     void requestStart(bool fromButton) {
@@ -170,7 +203,7 @@ class Roller final : public PluginSDK::Plugin {
         if (queue.empty()) return stop("Готово: нет поясов для ролла");
         auto b=std::ranges::find(belts,queue.front(),&Belt::target);
         if (b==belts.end() || !b->eligible || decide(b->values,reject)==roller::Unknown) return stop("Цель изменилась или недоступна");
-        if (phase==Wait || phase==Apply) {
+        if (phase==Wait || phase==Apply || phase==AimBelt || phase==ChooseOrb) {
             auto& w=funds[selected];
             if (selected==Stash && tab!=lockedTab) return stop("Вкладка изменилась");
             if (!w.snap.Ready || w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник недоступен");
@@ -200,14 +233,31 @@ class Roller final : public PluginSDK::Plugin {
                 lockedTab=tab;
             }
             stack=w.stack.Address; storage=w.snap.Value.Address; amount=w.total; original=b->values;
-            counter=bag.Value.ServerRequestCounter; destination=target;
-            if (!click(window,from,true)) return stop("Не удалось выбрать сферу");
-            phase=Apply; status="Выбрана сфера";
+            counter=bag.Value.ServerRequestCounter; destination=target; origin=from;
+            if (from.x==target.x && from.y==target.y) return stop("Координаты сферы и пояса совпали");
+            if (!sendMouse(window,origin,MouseAction::Hover)) return stop("Не удалось навести курсор на сферу");
+            phase=ChooseOrb; status="Наведение на Divine Orb";
         } else {
-            if (target.x!=destination.x || target.y!=destination.y || !click(window,target,false)) return stop("Применение прервано");
-            phase=Wait; status="Ожидание подтверждения расхода";
+            if (target.x!=destination.x || target.y!=destination.y) return stop("Пояс переместился");
+            if (phase==ChooseOrb) {
+                auto& w=funds[selected];
+                POINT from{};
+                if (!center(window,w.snap,w.stack,from) || from.x!=origin.x || from.y!=origin.y)
+                    return stop("Стопка сфер переместилась");
+                if (!sendMouse(window,origin,MouseAction::Right)) return stop("Не удалось выбрать сферу");
+                phase=AimBelt; status="Выбор Divine Orb";
+            } else if (phase==AimBelt) {
+                if (!cursorAt(origin) || !sendMouse(window,target,MouseAction::Hover)) return stop("Не удалось навести курсор на пояс");
+                phase=Apply; status="Наведение на Mageblood";
+            } else if (phase==Apply) {
+                if (!sendMouse(window,target,MouseAction::Left)) return stop("Применение прервано");
+                phase=Wait; status="Ожидание подтверждения расхода";
+            }
         }
-        stamp=bag.ScanStamp; currencyStamp=funds[selected].snap.ScanStamp; deadline=now+3500;
+        stamp=bag.ScanStamp; currencyStamp=funds[selected].snap.ScanStamp;
+        auto sentAt=GetTickCount64();
+        next=sentAt+delayMs[speed];
+        deadline=sentAt+(phase==Wait?10000:3500);
     }
 public:
     const char* GetName() const override { return "Mageblood Roller"; }
@@ -258,6 +308,7 @@ public:
         ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
         ImGui::BeginDisabled(phase!=Idle);
         if (ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала рюкзак)\0")) checked=false;
+        ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
         if (ImGui::Checkbox("Без лимита",&unlimited)) checked=false;
         if (!unlimited && ImGui::InputInt("Лимит на партию",&limit)) checked=false;
         ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
@@ -296,4 +347,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.1.1","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.1.2","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
