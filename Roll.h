@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -10,7 +11,9 @@ enum Result { Unknown, Keep, Roll };
 enum Source { Bag, Stash, Both };
 struct LegacyName { int id; std::string_view name; };
 inline constexpr LegacyName knownLegacy[]={
-    {3,"Bismuth"},{5,"Gold"},{9,"Ruby"},{10,"Sapphire"},{13,"Sulphur"},{14,"Topaz"}};
+    {9,"Ruby"},{10,"Sapphire"},{14,"Topaz"},{3,"Bismuth"},{5,"Gold"},{13,"Sulphur"},
+    {7,"Jade"},{1,"Amethyst"},{2,"Basalt"},{4,"Diamond"},{6,"Granite"},{8,"Quicksilver"},
+    {11,"Silver"},{12,"Stibnite"}};
 constexpr std::string_view nameOf(int id) {
     for (auto entry:knownLegacy) if (entry.id==id) return entry.name;
     return {};
@@ -19,6 +22,19 @@ constexpr Legacy combination(const Legacy& values) {
     auto result=values;
     std::sort(result.begin(),result.end());
     return result;
+}
+struct Group {
+    Legacy ids;
+    int duplicates;
+    constexpr bool operator==(const Group&) const=default;
+};
+constexpr std::optional<Group> groupOf(Legacy values) {
+    for (int id:values) if (id<0 || id>65535) return std::nullopt;
+    values=combination(values);
+    const auto end=std::unique(values.begin(),values.end());
+    const int duplicates=int(values.end()-end);
+    std::fill(end,values.end(),-1);
+    return Group{values,duplicates};
 }
 struct Combo {
     std::array<int,4> ids{-1,-1,-1,-1};
@@ -33,6 +49,7 @@ struct Combo {
 struct Rules {
     std::vector<int> excluded{9,10,14};
     std::vector<Combo> combinations;
+    std::vector<Group> groups;
     constexpr bool isExcluded(int id) const {
         return std::find(excluded.begin(),excluded.end(),id)!=excluded.end();
     }
@@ -56,6 +73,8 @@ struct Rules {
         if ((std::ranges::min)(values)<0) return Unknown;
         for (int id:excluded)
             if (std::find(values.begin(),values.end(),id)!=values.end()) return Roll;
+        if (const auto group=groupOf(values))
+            for (const auto& entry:groups) if (*group==entry) return Roll;
         for (auto& combo:combinations) if (containsAll(values,combo)) return Roll;
         return Keep;
     }
@@ -70,6 +89,13 @@ struct Rules {
         if (!combo.valid()) return false;
         if (std::find(combinations.begin(),combinations.end(),combo)!=combinations.end()) return false;
         combinations.push_back(combo);
+        return true;
+    }
+    constexpr bool excludeGroup(const Legacy& values) {
+        const auto group=groupOf(values);
+        if (!group) return false;
+        if (std::find(groups.begin(),groups.end(),*group)!=groups.end()) return false;
+        groups.push_back(*group);
         return true;
     }
 };
@@ -110,6 +136,36 @@ static_assert([] {
         rules.decide({9,5,13,14})!=Keep) return false;
     rules.toggle(9);
     return rules.decide({9,5,13,14})==Roll && rules.decide({3,5,13,14})==Keep;
+}());
+static_assert(groupOf({1,1,2,3})==groupOf({2,3,2,1}));
+static_assert(groupOf({1,1,2,3})==groupOf({3,1,2,3}));
+static_assert(groupOf({1,1,2,3})!=groupOf({1,1,2,4}));
+static_assert(groupOf({1,2,3,4})==groupOf({4,2,1,3}));
+static_assert(groupOf({1,1,1,2})==groupOf({1,2,2,1}));
+static_assert(groupOf({1,1,1,1})->duplicates==3);
+static_assert(!groupOf({1,1,2,-1}));
+static_assert(groupOf({1,2,3,4})->duplicates==0 && groupOf({1,1,2,3})->duplicates==1 &&
+              groupOf({1,1,2,2})->duplicates==2 && groupOf({1,1,1,2})->duplicates==2);
+static_assert(!groupOf({1,2,3,65536}) && !groupOf({-2,1,2,3}));
+static_assert([] {
+    Rules rules;
+    rules.excluded.clear();
+    if (rules.decide({1,1,2,3})!=Keep || rules.decide({2,2,1,3})!=Keep) return false;
+    if (!rules.excludeGroup({3,1,2,1})) return false;
+    if (rules.excludeGroup({1,3,2,1}) || rules.excludeGroup({1,2,-1,3}) ||
+        rules.excludeGroup({1,2,3,65536}) || rules.groups.size()!=1) return false;
+    if (rules.decide({2,1,3,1})!=Roll || rules.decide({2,2,1,3})!=Roll) return false;
+    if (rules.decide({1,1,2,4})!=Keep || rules.decide({1,2,3,4})!=Keep) return false;
+    if (rules.decide({-1,1,2,3})!=Unknown) return false;
+    if (!rules.excludeGroup({5,5,5,9})) return false;
+    if (rules.decide({9,5,5,5})!=Roll || rules.decide({5,9,9,5})!=Roll) return false;
+    if (rules.decide({5,5,5,5})!=Keep || rules.decide({5,9,9,10})!=Keep) return false;
+    if (!rules.addCombination({100,200})) return false;
+    if (rules.decide({400,300,200,100})!=Roll || rules.decide({300,400,500,600})!=Keep) return false;
+    for (auto it=rules.groups.begin();it!=rules.groups.end();++it)
+        if (it->duplicates==1) { rules.groups.erase(it); break; }
+    if (rules.decide({2,1,3,1})!=Keep || rules.decide({9,5,5,5})!=Roll) return false;
+    return rules.groups.size()==1 && rules.decide({300,400,500,600})==Keep;
 }());
 static_assert(source(Bag,0,1,0,0)==-1 && source(Stash,1,2,0,1)==Stash);
 static_assert(source(Both,1,1,1,0)==Stash && source(Both,1,0,1,0)==Bag && source(Both,0,1,1,0)==Stash);

@@ -1,6 +1,7 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
 #include "Roll.h"
+#include "PriceRules.h"
 #include "plugin_sdk/PluginUi.h"
 #include <cerrno>
 #include <charconv>
@@ -34,6 +35,7 @@ struct Belt {
     bool eligible=false;
     bool readable=true;
     std::string raw;
+    int effect=-1;
 };
 struct Wallet {
     int total=0;
@@ -48,6 +50,8 @@ Belt inspect(const Item& i, const PluginSDK::ItemMods& mods) {
     b.eligible=true;
     for (auto& m:mods.ExplicitMods) {
         b.raw+=m.Id+" / "+m.StatKey+" : "+std::to_string(m.Value0)+", "+std::to_string(m.Value1)+"\n";
+        if (m.StatKey=="local_unique_mages_legacy_effect_+%_per_duplicate_mages_legacy" &&
+            m.Value0>=25 && m.Value0<=50 && std::floor(m.Value0)==m.Value0) b.effect=int(m.Value0);
         for (int n=0;n<4;n++) if (m.StatKey=="local_unique_mages_legacy_"+std::to_string(n+1)) {
             if (b.values[n]!=-1 || !(m.Value0>=0 && m.Value0<=65535) || std::floor(m.Value0)!=m.Value0) {
                 b.values.fill(-1); return b;
@@ -250,6 +254,38 @@ class Roller final : public PluginSDK::Plugin {
     enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, HoldShift, AimBelt, Apply, Wait } phase=Idle;
     Rules rules;
     int startKey=VK_F8;
+    bool showPrices=false;
+    struct Market {
+        std::string league;
+        std::vector<pricing::Listing> offers;
+        uint64_t expires=0;
+        std::string label(const Belt& belt,uint64_t now) const {
+            if (now>=expires) return "xxx";
+            auto filter=pricing::filterFor(belt.values,belt.effect);
+            auto price=filter?pricing::lowest(*filter,league,offers):std::nullopt;
+            return price?formatAmount(*price)+" div":"xxx";
+        }
+    } market;
+    void drawPrices(uint64_t now) const {
+        const auto& snap=funds[Bag].snap;
+        const auto& grid=snap.Value.Grid;
+        if (!snap.Ready || !grid.Valid || grid.CellSize<1) return;
+        auto draw=ctx()->Game.IsMenuVisible()?ImGui::GetBackgroundDrawList():ImGui::GetForegroundDrawList();
+        for (const auto& belt:belts) {
+            if (!belt.eligible || !belt.readable) continue;
+            auto it=std::ranges::find(snap.Value.Items,belt.target.address,&Item::Address);
+            if (it==snap.Value.Items.end()) continue;
+            float x=it->ScreenValid?it->ScreenX:grid.GridScreenX+it->SlotX*grid.CellSize;
+            float y=it->ScreenValid?it->ScreenY:grid.GridScreenY+it->SlotY*grid.CellSize;
+            float w=it->ScreenValid?it->ScreenW:it->Width*grid.CellSize;
+            auto text=market.label(belt,now);
+            auto size=ImGui::CalcTextSize(text.c_str());
+            if (!(w>0 && x>=0 && y>=0)) continue;
+            ImVec2 pos{x+(w-size.x)*0.5f,y+2};
+            draw->AddRectFilled({pos.x-3,pos.y-1},{pos.x+size.x+3,pos.y+size.y+1},IM_COL32(0,0,0,190),2);
+            draw->AddText(pos,IM_COL32(255,230,155,255),text.c_str());
+        }
+    }
     int completed=0, planned=0;
     uint64_t noticeUntil=0;
     std::vector<Target> finished;
@@ -291,7 +327,9 @@ class Roller final : public PluginSDK::Plugin {
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(),ec);
         if (ec) { storageError="Не удалось сохранить правила и журнал"; return; }
-        std::ofstream out(file,std::ios::binary|std::ios::trunc);
+        auto temp=file;
+        temp+=L".tmp";
+        std::ofstream out(temp,std::ios::binary|std::ios::trunc);
         if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
         auto writeIds=[&](const int* ids,int count) {
             out<<'\t';
@@ -301,6 +339,9 @@ class Roller final : public PluginSDK::Plugin {
         out<<"excluded";
         writeIds(rules.excluded.data(),int(rules.excluded.size()));
         out<<'\n';
+        for (auto& group:rules.groups) {
+            out<<"group"; writeIds(group.ids.data(),4-group.duplicates); out<<'\n';
+        }
         for (auto& combo:rules.combinations) {
             out<<"combo"; writeIds(combo.ids.data(),combo.size); out<<'\n';
         }
@@ -312,7 +353,12 @@ class Roller final : public PluginSDK::Plugin {
             out<<"sale\t"<<sale.date; writeIds(sale.combo.data(),4);
             out<<'\t'<<sale.amount<<'\t'<<sale.unit<<'\n';
         }
-        if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
+        out.close();
+        if (!out || !MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            std::filesystem::remove(temp,ec);
+            storageError="Не удалось сохранить изменения. Они действуют только до перезапуска";
+            return;
+        }
         storageError.clear();
     }
     void loadJournal() {
@@ -337,6 +383,15 @@ class Roller final : public PluginSDK::Plugin {
                 std::sort(ids.begin(),ids.end());
                 ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
                 loaded.excluded=std::move(ids);
+            } else if (parts[0]=="group" && parts.size()==2) {
+                std::vector<int> ids;
+                if (!parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) continue;
+                std::sort(ids.begin(),ids.end());
+                if (std::adjacent_find(ids.begin(),ids.end())!=ids.end()) continue;
+                Legacy values{};
+                values.fill(ids.front());
+                std::copy(ids.begin(),ids.end(),values.begin());
+                loaded.excludeGroup(values);
             } else if (parts[0]=="combo" && parts.size()==2) {
                 std::vector<int> ids;
                 if (parseIdList(parts[1],ids) && ids.size()>=2 && ids.size()<=4) loaded.addCombination(ids);
@@ -624,6 +679,7 @@ public:
         auto file=DirectoryPath()/L"config"/L"roller.ini";
         int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());
         if (key>=VK_MBUTTON && key<=0xfe && key!=VK_F9 && !(key>=VK_LSHIFT && key<=VK_RMENU)) startKey=key;
+        showPrices=GetPrivateProfileIntW(L"Roller",L"ShowPrices",0,file.c_str())==1;
         loadJournal();
     }
     void SaveSettings() override {
@@ -631,8 +687,10 @@ public:
         auto folder=DirectoryPath()/L"config";
         std::error_code ec;
         std::filesystem::create_directories(folder,ec);
-        if (ec || !WritePrivateProfileStringW(L"Roller",L"StartKey",std::to_wstring(startKey).c_str(),(folder/L"roller.ini").c_str()))
-            status="Не удалось сохранить клавишу. Она действует до перезапуска";
+        auto file=folder/L"roller.ini";
+        if (ec || !WritePrivateProfileStringW(L"Roller",L"StartKey",std::to_wstring(startKey).c_str(),file.c_str()) ||
+            !WritePrivateProfileStringW(L"Roller",L"ShowPrices",showPrices?L"1":L"0",file.c_str()))
+            status="Не удалось сохранить настройки. Они действуют до перезапуска";
     }
     void OnDisable() override { stop("Отключено"); }
     void DrawUI() override {
@@ -667,12 +725,15 @@ public:
             draw->AddRectFilled({12,80},{32+size.x,96+size.y},IM_COL32(0,0,0,210),5);
             draw->AddText({22,88},IM_COL32(255,230,155,255),line.c_str());
         }
-        if (now<next || !ctx()->Game.IsInGame()) return;
-        next=now+(phase==Idle?750:timing[speed].poll);
-        refresh();
-        if (phase!=Idle) advance(window,now);
+        if (!ctx()->Game.IsInGame()) return;
+        if (now>=next) {
+            next=now+(phase==Idle?(showPrices?150:750):timing[speed].poll);
+            refresh();
+            if (phase!=Idle) advance(window,now);
+        }
+        if (showPrices && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
     }
-    bool WantsOverlay() const override { return phase!=Idle || GetTickCount64()<noticeUntil; }
+    bool WantsOverlay() const override { return showPrices || phase!=Idle || GetTickCount64()<noticeUntil; }
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
@@ -702,6 +763,8 @@ public:
         if (phase==Countdown) ImGui::Text("До запуска: %d с",int((deadline-(std::min)(deadline,uint64_t(GetTickCount64()))+999)/1000));
         if (!status.empty()) ImGui::TextWrapped("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
 
+        if (ImGui::Checkbox("Показывать цену",&showPrices)) SaveSettings();
+        if (showPrices) ImGui::TextWrapped("xxx — нет доступа к предложениям трейда PoE 2. Наведите на цену для проверки фильтра.");
         int toRoll=0, toKeep=0;
         for (auto& b:belts) {
             if (!b.readable || !b.eligible) continue;
@@ -729,7 +792,24 @@ public:
                 }
             }
             ImGui::Spacing();
-            ImGui::TextUnformatted("Нежелательные сочетания");
+            ImGui::Text("Исключённые группы (%d)",int(rules.groups.size()));
+            ImGui::PushID("groups");
+            int removeGroup=-1;
+            for (int i=0;i<int(rules.groups.size());++i) {
+                const auto& group=rules.groups[i];
+                ImGui::PushID(i);
+                if (ImGui::Button("Убрать")) removeGroup=i;
+                ImGui::SameLine();
+                constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
+                ImGui::TextWrapped("%s · %s",describeValues(group.ids.data(),4-group.duplicates).c_str(),counts[group.duplicates]);
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+            if (removeGroup>=0) {
+                rules.groups.erase(rules.groups.begin()+removeGroup);
+                saveJournal();
+            }
+            ImGui::TextUnformatted("Ручные сочетания с учётом повторов");
             ImGui::SameLine();
             ImGui::TextDisabled("(%d)",int(rules.combinations.size()));
             ImGui::SameLine();
@@ -789,12 +869,13 @@ public:
         if (ImGui::CollapsingHeader(beltsHeader.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::BeginDisabled(!idle);
             if (belts.empty()) ImGui::TextDisabled("Mageblood не найден в рюкзаке");
-            else if (ImGui::BeginTable("beltsTable",5,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
+            else if (ImGui::BeginTable(showPrices?"pricedBelts":"beltsTable",showPrices?6:5,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("Слот",ImGuiTableColumnFlags_WidthFixed,42.0f);
                 ImGui::TableSetupColumn("Legacy",ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("Решение",ImGuiTableColumnFlags_WidthFixed,82.0f);
                 ImGui::TableSetupColumn("Продажи",ImGuiTableColumnFlags_WidthFixed,180.0f);
                 ImGui::TableSetupColumn("",ImGuiTableColumnFlags_WidthFixed,105.0f);
+                if (showPrices) ImGui::TableSetupColumn("Цена",ImGuiTableColumnFlags_WidthFixed,72.0f);
                 ImGui::TableHeadersRow();
                 for (int idx=0;idx<int(belts.size());++idx) {
                     auto& belt=belts[idx];
@@ -824,13 +905,22 @@ public:
                         }
                     } else ImGui::TextDisabled("—");
                     ImGui::TableSetColumnIndex(4);
-                    if (belt.eligible && result!=roller::Unknown && ImGui::Button("Исключить…")) {
-                        for (int slot=0;slot<4;++slot) {
-                            comboPick[slot]=0;
-                            for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j)
-                                if (belt.values[slot]==knownLegacy[j].id) comboPick[slot]=j+1;
+                    if (belt.eligible && result!=roller::Unknown) {
+                        auto group=groupOf(belt.values);
+                        if (group && std::ranges::find(rules.groups,*group)!=rules.groups.end())
+                            ImGui::TextDisabled("Исключено");
+                        else if (ImGui::Button("Исключать") && rules.excludeGroup(belt.values)) saveJournal();
+                    }
+                    if (showPrices) {
+                        ImGui::TableSetColumnIndex(5);
+                        ImGui::TextUnformatted(market.label(belt,GetTickCount64()).c_str());
+                        if (ImGui::IsItemHovered()) {
+                            auto filter=pricing::filterFor(belt.values,belt.effect);
+                            if (filter) ImGui::SetTooltip("%s\nДубли: %d | Эффект от %d%% | Слоты чармов от %d\nМинимум в Divine Orb",
+                                describeValues(filter->group.ids.data(),4-filter->group.duplicates).c_str(),
+                                filter->group.duplicates,filter->effectMin,filter->charmMin);
+                            else ImGui::SetTooltip("Недостаточно данных о Legacy или усилении");
                         }
-                        comboHint.clear(); comboOpen=true;
                     }
                     ImGui::PopID();
                 }
@@ -921,4 +1011,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.4.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
