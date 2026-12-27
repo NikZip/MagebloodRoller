@@ -19,6 +19,7 @@ struct Belt {
     Target target;
     Legacy values{-1,-1,-1,-1};
     bool eligible=false;
+    bool readable=true;
     std::string raw;
 };
 struct Wallet {
@@ -29,7 +30,8 @@ struct Wallet {
 
 Belt inspect(const Item& i, const PluginSDK::ItemMods& mods) {
     Belt b{{i.Address,i.SlotX,i.SlotY}};
-    if (!mods.Valid || mods.Rarity!=3 || !mods.IsIdentified || mods.IsCorrupted || mods.IsMirrored) return b;
+    b.readable=mods.Valid;
+    if (!b.readable || mods.Rarity!=3 || !mods.IsIdentified || mods.IsCorrupted || mods.IsMirrored) return b;
     b.eligible=true;
     for (auto& m:mods.ExplicitMods) {
         b.raw+=m.Id+" / "+m.StatKey+" : "+std::to_string(m.Value0)+", "+std::to_string(m.Value1)+"\n";
@@ -115,13 +117,17 @@ bool sendMouse(HWND window,POINT p,MouseAction action) {
 
 class Roller final : public PluginSDK::Plugin {
     enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, AimBelt, Apply, Wait } phase=Idle;
-    static constexpr Reject reject{9,10,14};
+    Rules rules;
     int startKey=VK_F8;
-    static_assert(decide({10,3,14,13},reject)==Roll);
-    static_assert(decide({5,9,10,3},reject)==Roll);
-    static_assert(decide({5,3,13,3},reject)==Keep);
-    bool checked=false, unlimited=false, startHeld=false;
-    int mode=Bag, limit=1, spent=0, selected=-1, tab=-1, lockedTab=-1;
+    int completed=0, planned=0;
+    uint64_t noticeUntil=0;
+    std::vector<Target> finished;
+    std::vector<Target> preview;
+    bool reviewing=false;
+    bool startHeld=false;
+    int mode=Bag, limit=0, spent=0, selected=-1, tab=-1, lockedTab=-1;
+    uintptr_t backpack=0;
+    RollReceipt receipt;
     uint64_t next=0, deadline=0, area=0, stamp=0, currencyStamp=0;
     int counter=0, amount=0;
     uintptr_t stack=0, storage=0;
@@ -136,34 +142,63 @@ class Roller final : public PluginSDK::Plugin {
     int available() const {
         return (mode==Stash?0:funds[Bag].total)+(mode==Bag?0:funds[Stash].total);
     }
-    const char* blocked() const {
-        if (!ctx()->Game.IsInGame()) return "Войдите в игру";
-        if (!funds[Bag].snap.Ready) return "Откройте рюкзак и дождитесь чтения предметов";
-        if (belts.empty()) return "Положите Mageblood в рюкзак";
-        bool any=false;
-        for (auto& b:belts) if (b.eligible) {
-            auto result=decide(b.values,reject);
-            if (result==roller::Unknown) return "Не удалось прочитать пояс. Откройте рюкзак заново";
-            any|=result==Roll;
+    static std::string describe(const Legacy& values) {
+        std::string text;
+        for (auto v:values) {
+            if (!text.empty()) text+=" / ";
+            auto name=nameOf(v);
+            if (name.empty()) text+="Legacy #"+std::to_string(v);
+            else text+=name;
         }
-        if (!any) return "Нет поясов для ролла";
-        if (!available()) return mode==Bag?"Положите Divine Orb в рюкзак":"Откройте личную валютную вкладку с Divine Orb";
-        if (!unlimited && limit<=0) return "Укажите положительный лимит";
-        if (!checked) return "Подтвердите расход Divine Orb, чтобы начать";
-        return nullptr;
+        return text;
+    }
+    void scanBatch(Snapshot& bag,uint64_t now) {
+        std::vector<Target> candidates;
+        for (auto& belt:belts) {
+            if (!belt.readable || (belt.eligible && rules.decide(belt.values)==roller::Unknown)) {
+                reviewing=false;
+                status="Жду данные всех поясов";
+                return;
+            }
+            if (belt.eligible && rules.decide(belt.values)==Roll) candidates.push_back(belt.target);
+        }
+        if (!reviewing || preview!=candidates) {
+            reviewing=true; preview=candidates; stamp=bag.ScanStamp;
+            return;
+        }
+        for (auto& target:finished) {
+            auto it=std::ranges::find(belts,target,&Belt::target);
+            if (it==belts.end() || !it->eligible || rules.decide(it->values)==Roll)
+                return stop("Результат пояса изменился при сверке");
+        }
+        if (candidates.empty()) return stop(completed?"Все пояса готовы":belts.empty()?"В рюкзаке нет Mageblood":"Нет поясов для ролла");
+        queue=std::move(candidates);
+        planned=completed+int(queue.size());
+        area=bag.AreaChangeCounter; backpack=bag.Value.Address;
+        phase=Select; deadline=now+10000;
+    }
+    void finishBelt(uint64_t now) {
+        finished.push_back(queue.front());
+        queue.erase(queue.begin());
+        ++completed;
+        if (queue.empty()) {
+            phase=Starting; reviewing=false; deadline=now+10000;
+            status="Финальная проверка поясов";
+        }
     }
     void stop(std::string why) {
         if (phase==AimBelt || phase==Apply || phase==Wait) why+=". Проверьте курсор: снимите сферу правой кнопкой";
-        phase=Idle; status=why; queue.clear();
+        noticeUntil=GetTickCount64()+6000; phase=Idle; status=why; queue.clear();
     }
     void requestStart(bool fromButton) {
-        if (auto reason=blocked()) return stop(reason);
+        if (!ctx()->Game.IsInGame()) return stop("Войдите в игру");
+        if (limit<0) return stop("Лимит не может быть отрицательным");
         phase=Countdown;
         deadline=GetTickCount64()+(fromButton?5000:0);
         status="Закройте меню и вернитесь в игру. F9 — отмена";
     }
     void start() {
-        spent=0; lockedTab=-1; status="Ожидание свежего снимка";
+        spent=completed=planned=0; finished.clear(); reviewing=false; backpack=0; next=0; lockedTab=-1; status="Ожидание свежего снимка";
         phase=Starting; deadline=GetTickCount64()+4000; stamp=ctx()->Inventory.ReadSnapshot(1).ScanStamp;
         ctx()->Inventory.Scan(-1);
     }
@@ -176,7 +211,12 @@ class Roller final : public PluginSDK::Plugin {
             auto name=inv.GetName(v.InventoryId);
             if (!name || !std::string_view(name).starts_with("Stash") || v.InventoryId==PSDK_INVENTORY_ID_GUILD_STASH) continue;
             auto w=wallet(inv.ReadSnapshot(v.InventoryId));
-            if (!w.snap.Ready || !w.total || !w.stack.ScreenValid) continue;
+            if (!w.snap.Ready) continue;
+            if (phase==Wait && selected==Stash && w.snap.Value.Address==storage) {
+                funds[Stash]=std::move(w);
+                break;
+            }
+            if (!w.total || !w.stack.ScreenValid) continue;
             if (funds[Stash].total) { funds[Stash]={}; break; }
             funds[Stash]=std::move(w);
         }
@@ -188,42 +228,56 @@ class Roller final : public PluginSDK::Plugin {
     }
     void advance(HWND window,uint64_t now) {
         auto& bag=funds[Bag].snap;
-        if (!bag.Ready || !bag.Value.Grid.Valid || !bag.Value.Address || bag.Value.ServerRequestCounter<=0) return stop("Нет свежей сетки или счётчика инвентаря (Fixer 426+)");
+        if (!bag.Ready && (phase==Wait || phase==Starting)) return;
+        if (!bag.Ready || !bag.Value.Grid.Valid || !bag.Value.Address) return stop("Откройте рюкзак");
         if (bag.ScanStamp==stamp) return;
         if (phase==Starting) {
-            area=bag.AreaChangeCounter;
-            for (auto& b:belts) if (b.eligible) {
-                auto r=decide(b.values,reject);
-                if (r==roller::Unknown) return stop("Не распознаны все четыре Legacy");
-                if (r==Roll) queue.push_back(b.target);
-            }
-            phase=Select;
+            if (backpack && (bag.AreaChangeCounter!=area || bag.Value.Address!=backpack)) return stop("Рюкзак изменился");
+            scanBatch(bag,now);
+            return;
         }
         if (bag.AreaChangeCounter!=area) return stop("Сменилась зона");
         if (queue.empty()) return stop("Готово: нет поясов для ролла");
+        if (bag.Value.Address!=backpack) return stop("Рюкзак изменился");
+        if (phase==Wait) {
+            auto& w=funds[selected];
+            if (selected==Stash && tab!=lockedTab) return stop("Вкладка изменилась");
+            if (!w.snap.Ready || w.snap.ScanStamp==currencyStamp) return;
+            if (w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник изменился");
+            auto& current=queue.front();
+            auto result=std::ranges::find_if(belts,[&](const Belt& belt) {
+                return belt.target.x==current.x && belt.target.y==current.y;
+            });
+            if (result==belts.end() || !result->eligible || rules.decide(result->values)==roller::Unknown) return;
+            if (result->target.address!=current.address && std::ranges::find(bag.Value.Items,current.address,&Item::Address)!=bag.Value.Items.end())
+                return stop("Пояс переместился");
+            bool updated=bag.Value.ServerRequestCounter!=counter || result->values!=original || result->target.address!=current.address;
+            status=w.total==amount?"Жду расход Divine Orb":!updated?"Жду обновление Mageblood":"Сверяю результат";
+            if (!receipt.accept(bag.ScanStamp,result->target.address,result->values,amount,w.total,updated)) return;
+            ++spent;
+            current=result->target;
+            phase=Select;
+            if (rules.decide(result->values)!=Roll) finishBelt(now);
+            if (!queue.empty() && limit>0 && spent>=limit) return stop("Лимит исчерпан");
+            stamp=bag.ScanStamp;
+            deadline=now+10000;
+            return;
+        }
         auto b=std::ranges::find(belts,queue.front(),&Belt::target);
-        if (b==belts.end() || !b->eligible || decide(b->values,reject)==roller::Unknown) return stop("Цель изменилась или недоступна");
-        if (phase==Wait || phase==Apply || phase==AimBelt || phase==ChooseOrb) {
+        if (b==belts.end() || !b->eligible || rules.decide(b->values)==roller::Unknown) return stop("Цель изменилась или недоступна");
+        if (phase==Apply || phase==AimBelt || phase==ChooseOrb) {
             auto& w=funds[selected];
             if (selected==Stash && tab!=lockedTab) return stop("Вкладка изменилась");
             if (!w.snap.Ready || w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник недоступен");
             if (w.snap.ScanStamp==currencyStamp) return;
-            if (phase==Wait) {
-                if (!confirmed(counter,bag.Value.ServerRequestCounter,amount,w.total,true)) return;
-                ++spent; phase=Select; stamp=bag.ScanStamp; deadline=now+3000;
-                if (decide(b->values,reject)==Keep) queue.erase(queue.begin());
-                if (queue.empty()) return stop("Все пояса готовы");
-                if (!unlimited && spent>=limit) return stop("Лимит исчерпан");
-                return;
-            }
             if (w.total!=amount || w.stack.Address!=stack || b->values!=original || bag.Value.ServerRequestCounter!=counter) return stop("Изменение перед применением");
         }
-        if (decide(b->values,reject)==Keep) { queue.erase(queue.begin()); return; }
+        if (rules.decide(b->values)!=Roll) { finishBelt(now); return; }
         auto item=std::ranges::find(bag.Value.Items,b->target.address,&Item::Address);
         POINT target{};
         if (item==bag.Value.Items.end() || !center(window,bag,*item,target)) return stop("Пояс не виден");
         if (phase==Select) {
-            selected=source(mode,funds[Bag].total,funds[Stash].total,spent,unlimited?0:limit);
+            selected=source(mode,funds[Bag].total,funds[Stash].total,spent,limit);
             if (selected<0) return stop("Нет доступных Divine Orb или исчерпан лимит");
             auto& w=funds[selected];
             POINT from{};
@@ -251,7 +305,8 @@ class Roller final : public PluginSDK::Plugin {
                 phase=Apply; status="Наведение на Mageblood";
             } else if (phase==Apply) {
                 if (!sendMouse(window,target,MouseAction::Left)) return stop("Применение прервано");
-                phase=Wait; status="Ожидание подтверждения расхода";
+                receipt={};
+                phase=Wait; status="Ожидание результата ролла";
             }
         }
         stamp=bag.ScanStamp; currencyStamp=funds[selected].snap.ScanStamp;
@@ -276,7 +331,7 @@ public:
         if (ec || !WritePrivateProfileStringW(L"Roller",L"StartKey",std::to_wstring(startKey).c_str(),(folder/L"roller.ini").c_str()))
             status="Не удалось сохранить клавишу. Она действует до перезапуска";
     }
-    void OnDisable() override { stop("Отключено"); checked=false; }
+    void OnDisable() override { stop("Отключено"); }
     void DrawUI() override {
         auto now=GetTickCount64();
         if (!ctx()->ImGuiContext) return;
@@ -294,23 +349,31 @@ public:
             if (ctx()->Game.IsMenuVisible()) return stop("Закройте меню Fixer и повторите запуск горячей клавишей");
             if (phase==Countdown) start();
             for (int key:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LBUTTON,VK_RBUTTON}) if (GetAsyncKeyState(key)&0x8000) return stop("Вмешательство пользователя");
-            if (now>deadline) return stop("Таймаут. Проверьте результат вручную");
+            if (now>deadline) return stop("Таймаут: "+status);
+        }
+        if ((phase!=Idle || now<noticeUntil) && active && !ctx()->Game.IsMenuVisible()) {
+            auto draw=ImGui::GetForegroundDrawList();
+            std::string line="Mageblood  "+std::to_string(completed)+"/"+std::to_string(planned)+"   Divine: "+std::to_string(spent)+"   "+status;
+            if (phase!=Idle) line+="   F9 — стоп";
+            auto size=ImGui::CalcTextSize(line.c_str());
+            draw->AddRectFilled({12,80},{32+size.x,96+size.y},IM_COL32(0,0,0,210),5);
+            draw->AddText({22,88},IM_COL32(255,230,155,255),line.c_str());
         }
         if (now<next || !ctx()->Game.IsInGame()) return;
         next=now+(phase==Idle?750:250);
         refresh();
         if (phase!=Idle) advance(window,now);
     }
+    bool WantsOverlay() const override { return phase!=Idle || GetTickCount64()<noticeUntil; }
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         ImGui::TextWrapped("Роллим только пояса с Ruby, Sapphire или Topaz. Остальные не трогаем.");
         ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
         ImGui::BeginDisabled(phase!=Idle);
-        if (ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала рюкзак)\0")) checked=false;
+        ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала рюкзак)\0");
         ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
-        if (ImGui::Checkbox("Без лимита",&unlimited)) checked=false;
-        if (!unlimited && ImGui::InputInt("Лимит на партию",&limit)) checked=false;
+        ImGui::InputInt("Лимит (0 = без лимита)",&limit);
         ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
         int key=startKey;
         if (PluginUi::HotkeyCapture("##startKey",&key,"Нажмите и выберите клавишу",false)) {
@@ -318,27 +381,40 @@ public:
                 status="Эта клавиша зарезервирована. Выберите другую";
             else { startKey=key; status.clear(); SaveSettings(); }
         }
-        ImGui::Text("На партию: до %d Divine Orb из доступных сейчас",unlimited?available():(std::max)(0,(std::min)(limit,available())));
-        if (ImGui::Checkbox("Разрешить расход Divine Orb",&checked)) status.clear();
-        auto reason=blocked();
-        ImGui::BeginDisabled(reason!=nullptr);
+        if (!limit) ImGui::Text("Без лимита. Доступно: %d Divine Orb",available());
+
         if (ImGui::Button("Старт через 5 секунд")) requestStart(true);
-        ImGui::EndDisabled(); ImGui::EndDisabled();
+        ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Стоп (F9)")) stop("Остановлено");
-        if (phase==Idle) ImGui::TextWrapped("%s",reason?reason:"После старта закройте меню Fixer и оставьте рюкзак открытым.");
+        if (phase==Idle) ImGui::TextWrapped("%s","После старта закройте меню Fixer и оставьте рюкзак открытым.");
         if (phase==Countdown) ImGui::Text("До запуска: %d с",int((deadline-(std::min)(deadline,uint64_t(GetTickCount64()))+999)/1000));
         if (!status.empty()) ImGui::TextWrapped("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
         ImGui::Separator();
         for (auto& b:belts) {
-            auto r=decide(b.values,reject);
-            std::string label=!b.eligible?"Пропуск":r==roller::Unknown?"Нет данных":r==Keep?"Готов":"Ролл:";
-            if (b.eligible && r==Roll) for (int v:b.values) {
-                if (v==9) label+=" Ruby";
-                if (v==10) label+=" Sapphire";
-                if (v==14) label+=" Topaz";
+            auto r=rules.decide(b.values);
+            std::string label=!b.readable?"Чтение":!b.eligible?"Пропуск":r==roller::Unknown?"Нет данных":r==Exception?"Исключение":r==Keep?"Готов":"Ролл";
+            ImGui::TextWrapped("Ряд %d, столбец %d — %s  %s",b.target.y+1,b.target.x+1,label.c_str(),
+                b.eligible && r!=roller::Unknown?describe(b.values).c_str():"");
+        }
+        if (ImGui::CollapsingHeader("Исключения для комбинаций")) {
+            ImGui::BeginDisabled(phase!=Idle);
+            ImGui::TextWrapped("Сохранить точный набор из четырёх Legacy на время сеанса. Порядок не важен, повторы учитываются. По умолчанию исключений нет.");
+            int id=0;
+            for (auto& b:belts) if (b.eligible && rules.decide(b.values)==Roll) {
+                ImGui::PushID(++id);
+                if (ImGui::Button("Оставлять")) rules.allow(b.values);
+                ImGui::SameLine(); ImGui::TextUnformatted(describe(b.values).c_str());
+                ImGui::PopID();
             }
-            ImGui::Text("Ряд %d, столбец %d — %s",b.target.y+1,b.target.x+1,label.c_str());
+            for (auto it=rules.exceptions.begin(); it!=rules.exceptions.end();) {
+                ImGui::PushID(++id);
+                bool remove=ImGui::Button("Убрать");
+                ImGui::SameLine(); ImGui::TextUnformatted(describe(*it).c_str());
+                ImGui::PopID();
+                if (remove) it=rules.exceptions.erase(it); else ++it;
+            }
+            ImGui::EndDisabled();
         }
         if (ImGui::CollapsingHeader("Технические данные"))
             for (auto& b:belts) ImGui::TextWrapped("%s",b.raw.c_str());
@@ -347,4 +423,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.1.2","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.2.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
