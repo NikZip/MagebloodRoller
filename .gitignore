@@ -1,0 +1,9 @@
+/sdk/
+/tools/
+/tmp/
+/tools.py
+*.dll
+*.zip
+*.obj
+*.lib
+*.exp
