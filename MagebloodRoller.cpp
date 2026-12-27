@@ -1,6 +1,7 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
 #include "Roll.h"
+#include "plugin_sdk/PluginUi.h"
 #include <cmath>
 #include <tuple>
 #include <string_view>
@@ -82,10 +83,14 @@ bool click(HWND window,POINT p,bool right) {
 }
 
 class Roller final : public PluginSDK::Plugin {
-    enum Phase { Idle, Starting, Select, Apply, Wait } phase=Idle;
-    Reject reject{-1,-1,-1};
+    enum Phase { Idle, Countdown, Starting, Select, Apply, Wait } phase=Idle;
+    static constexpr Reject reject{9,10,14};
+    int startKey=VK_F8;
+    static_assert(decide({10,3,14,13},reject)==Roll);
+    static_assert(decide({5,9,10,3},reject)==Roll);
+    static_assert(decide({5,3,13,3},reject)==Keep);
     bool checked=false, unlimited=false, startHeld=false;
-    int mode=Bag, limit=10, spent=0, selected=-1, tab=-1, lockedTab=-1;
+    int mode=Bag, limit=1, spent=0, selected=-1, tab=-1, lockedTab=-1;
     uint64_t next=0, deadline=0, area=0, stamp=0, currencyStamp=0;
     int counter=0, amount=0;
     uintptr_t stack=0, storage=0;
@@ -94,13 +99,37 @@ class Roller final : public PluginSDK::Plugin {
     std::vector<Target> queue;
     std::vector<Belt> belts;
     Wallet funds[2];
-    std::string status="Просмотр. F8 — старт, F9 — стоп";
+    std::string status;
+    int available() const {
+        return (mode==Stash?0:funds[Bag].total)+(mode==Bag?0:funds[Stash].total);
+    }
+    const char* blocked() const {
+        if (!ctx()->Game.IsInGame()) return "Войдите в игру";
+        if (!funds[Bag].snap.Ready) return "Откройте рюкзак и дождитесь чтения предметов";
+        if (belts.empty()) return "Положите Mageblood в рюкзак";
+        bool any=false;
+        for (auto& b:belts) if (b.eligible) {
+            auto result=decide(b.values,reject);
+            if (result==roller::Unknown) return "Не удалось прочитать пояс. Откройте рюкзак заново";
+            any|=result==Roll;
+        }
+        if (!any) return "Нет поясов для ролла";
+        if (!available()) return mode==Bag?"Положите Divine Orb в рюкзак":"Откройте личную валютную вкладку с Divine Orb";
+        if (!unlimited && limit<=0) return "Укажите положительный лимит";
+        if (!checked) return "Подтвердите расход Divine Orb, чтобы начать";
+        return nullptr;
+    }
     void stop(std::string why) {
         if (phase==Apply) why+=". Проверьте курсор: снимите сферу правой кнопкой";
         phase=Idle; status=why; queue.clear();
     }
+    void requestStart(bool fromButton) {
+        if (auto reason=blocked()) return stop(reason);
+        phase=Countdown;
+        deadline=GetTickCount64()+(fromButton?5000:0);
+        status="Закройте меню и вернитесь в игру. F9 — отмена";
+    }
     void start() {
-        if (!checked || !valid(reject) || (!unlimited && limit<=0)) return stop("Проверьте индексы и лимит");
         spent=0; lockedTab=-1; status="Ожидание свежего снимка";
         phase=Starting; deadline=GetTickCount64()+4000; stamp=ctx()->Inventory.ReadSnapshot(1).ScanStamp;
         ctx()->Inventory.Scan(-1);
@@ -182,16 +211,38 @@ class Roller final : public PluginSDK::Plugin {
     }
 public:
     const char* GetName() const override { return "Mageblood Roller"; }
+    void OnEnable(bool) override {
+        startHeld=true;
+        if (DirectoryPath().empty()) return;
+        auto file=DirectoryPath()/L"config"/L"roller.ini";
+        int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());
+        if (key>=VK_MBUTTON && key<=0xfe && key!=VK_F9 && !(key>=VK_LSHIFT && key<=VK_RMENU)) startKey=key;
+    }
+    void SaveSettings() override {
+        if (DirectoryPath().empty()) return;
+        auto folder=DirectoryPath()/L"config";
+        std::error_code ec;
+        std::filesystem::create_directories(folder,ec);
+        if (ec || !WritePrivateProfileStringW(L"Roller",L"StartKey",std::to_wstring(startKey).c_str(),(folder/L"roller.ini").c_str()))
+            status="Не удалось сохранить клавишу. Она действует до перезапуска";
+    }
     void OnDisable() override { stop("Отключено"); checked=false; }
     void DrawUI() override {
         auto now=GetTickCount64();
-        bool held=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-        bool pressed=held && !startHeld; startHeld=held;
+        if (!ctx()->ImGuiContext) return;
+        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        bool capture=PluginUi::IsCapturingHotkey();
+        bool held=startKey && (GetAsyncKeyState(startKey)&0x8000);
+        bool pressed=held && !startHeld && !capture; startHeld=held || capture;
         HWND window=ctx()->Game.GetGameWindow();
         bool active=window && window==GetForegroundWindow() && ctx()->Game.IsInGame();
-        if (pressed && active && phase==Idle) start();
+        if (pressed && active && phase==Idle) requestStart(ctx()->Game.IsMenuVisible());
         if (phase!=Idle) {
-            if (!active || (GetAsyncKeyState(VK_F9)&0x8000)) return stop("Остановлено");
+            if (GetAsyncKeyState(VK_F9)&0x8000) return stop("Остановлено по F9");
+            if (phase==Countdown && now<deadline) return;
+            if (!active) return stop("Игра не в фокусе. Вернитесь в игру и запустите снова");
+            if (ctx()->Game.IsMenuVisible()) return stop("Закройте меню Fixer и повторите запуск горячей клавишей");
+            if (phase==Countdown) start();
             for (int key:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LBUTTON,VK_RBUTTON}) if (GetAsyncKeyState(key)&0x8000) return stop("Вмешательство пользователя");
             if (now>deadline) return stop("Таймаут. Проверьте результат вручную");
         }
@@ -203,27 +254,46 @@ public:
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-        ImGui::TextWrapped("%s",status.c_str());
-        ImGui::Text("Divine Orb: рюкзак %d / вкладка %d | Расход: %d",funds[0].total,funds[1].total,spent);
-        if (!queue.empty()) ImGui::Text("Цель [%d,%d], осталось %d",queue.front().x,queue.front().y,int(queue.size()));
+        ImGui::TextWrapped("Роллим только пояса с Ruby, Sapphire или Topaz. Остальные не трогаем.");
+        ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
         ImGui::BeginDisabled(phase!=Idle);
-        ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба\0");
-        ImGui::Checkbox("Без лимита",&unlimited);
-        if (!unlimited) ImGui::InputInt("Лимит на партию",&limit);
-        if (ImGui::InputInt3("Ruby / Sapphire / Topaz",reject.data())) checked=false;
-        ImGui::TextWrapped("Сверьте индексы с подсказками игры. -1 = неизвестно. F8 — запуск в игре, F9 — стоп.");
-        ImGui::Checkbox("Проверил индексы и источник",&checked);
-        ImGui::EndDisabled();
-        if (ImGui::Button("Стоп")) stop("Остановлено");
-        for (auto& b:belts) {
-            auto& v=b.values;
-            auto r=decide(v,reject);
-            ImGui::Text("[%d,%d] %d / %d / %d / %d : %s",b.target.x,b.target.y,v[0],v[1],v[2],v[3],!b.eligible?"пропуск":r==roller::Unknown?"проверить":r==Roll?"ролл":"готов");
-            ImGui::TextWrapped("%s",b.raw.c_str());
+        if (ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала рюкзак)\0")) checked=false;
+        if (ImGui::Checkbox("Без лимита",&unlimited)) checked=false;
+        if (!unlimited && ImGui::InputInt("Лимит на партию",&limit)) checked=false;
+        ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
+        int key=startKey;
+        if (PluginUi::HotkeyCapture("##startKey",&key,"Нажмите и выберите клавишу",false)) {
+            if (key==VK_F9 || key==VK_RBUTTON || key==VK_LBUTTON || (key>=VK_LSHIFT && key<=VK_RMENU))
+                status="Эта клавиша зарезервирована. Выберите другую";
+            else { startKey=key; status.clear(); SaveSettings(); }
         }
+        ImGui::Text("На партию: до %d Divine Orb из доступных сейчас",unlimited?available():(std::max)(0,(std::min)(limit,available())));
+        if (ImGui::Checkbox("Разрешить расход Divine Orb",&checked)) status.clear();
+        auto reason=blocked();
+        ImGui::BeginDisabled(reason!=nullptr);
+        if (ImGui::Button("Старт через 5 секунд")) requestStart(true);
+        ImGui::EndDisabled(); ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Стоп (F9)")) stop("Остановлено");
+        if (phase==Idle) ImGui::TextWrapped("%s",reason?reason:"После старта закройте меню Fixer и оставьте рюкзак открытым.");
+        if (phase==Countdown) ImGui::Text("До запуска: %d с",int((deadline-(std::min)(deadline,uint64_t(GetTickCount64()))+999)/1000));
+        if (!status.empty()) ImGui::TextWrapped("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
+        ImGui::Separator();
+        for (auto& b:belts) {
+            auto r=decide(b.values,reject);
+            std::string label=!b.eligible?"Пропуск":r==roller::Unknown?"Нет данных":r==Keep?"Готов":"Ролл:";
+            if (b.eligible && r==Roll) for (int v:b.values) {
+                if (v==9) label+=" Ruby";
+                if (v==10) label+=" Sapphire";
+                if (v==14) label+=" Topaz";
+            }
+            ImGui::Text("Ряд %d, столбец %d — %s",b.target.y+1,b.target.x+1,label.c_str());
+        }
+        if (ImGui::CollapsingHeader("Технические данные"))
+            for (auto& b:belts) ImGui::TextWrapped("%s",b.raw.c_str());
     }
 };
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.1.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.1.1","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
