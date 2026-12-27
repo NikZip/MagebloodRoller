@@ -1,7 +1,7 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
 #include "Roll.h"
-#include "PriceRules.h"
+#include "Trade.h"
 #include "plugin_sdk/PluginUi.h"
 #include <cerrno>
 #include <charconv>
@@ -255,30 +255,30 @@ class Roller final : public PluginSDK::Plugin {
     Rules rules;
     int startKey=VK_F8;
     bool showPrices=false;
-    struct Market {
-        std::string league;
-        std::vector<pricing::Listing> offers;
-        uint64_t expires=0;
-        std::string label(const Belt& belt,uint64_t now) const {
-            if (now>=expires) return "xxx";
-            auto filter=pricing::filterFor(belt.values,belt.effect);
-            auto price=filter?pricing::lowest(*filter,league,offers):std::nullopt;
-            return price?formatAmount(*price)+" div":"xxx";
-        }
-    } market;
+    pricing::Market market;
+    char proxyText[512]{};
+    int proxyMode=0;
+    std::string priceLabel(const Belt& belt,uint64_t now) const {
+        if (!belt.eligible || !belt.readable || rules.decide(belt.values)!=Keep) return "—";
+        auto filter=pricing::filterFor(belt.values,belt.effect);
+        if (!filter) return "xxx";
+        auto quote=market.find(*filter,now);
+        if (!quote) return market.error.empty()?"...":"xxx";
+        return quote->amount?formatAmount(*quote->amount)+" div":"xxx";
+    }
     void drawPrices(uint64_t now) const {
         const auto& snap=funds[Bag].snap;
         const auto& grid=snap.Value.Grid;
         if (!snap.Ready || !grid.Valid || grid.CellSize<1) return;
         auto draw=ctx()->Game.IsMenuVisible()?ImGui::GetBackgroundDrawList():ImGui::GetForegroundDrawList();
         for (const auto& belt:belts) {
-            if (!belt.eligible || !belt.readable) continue;
+            if (!belt.eligible || !belt.readable || rules.decide(belt.values)!=Keep) continue;
             auto it=std::ranges::find(snap.Value.Items,belt.target.address,&Item::Address);
             if (it==snap.Value.Items.end()) continue;
             float x=it->ScreenValid?it->ScreenX:grid.GridScreenX+it->SlotX*grid.CellSize;
             float y=it->ScreenValid?it->ScreenY:grid.GridScreenY+it->SlotY*grid.CellSize;
             float w=it->ScreenValid?it->ScreenW:it->Width*grid.CellSize;
-            auto text=market.label(belt,now);
+            auto text=priceLabel(belt,now);
             auto size=ImGui::CalcTextSize(text.c_str());
             if (!(w>0 && x>=0 && y>=0)) continue;
             ImVec2 pos{x+(w-size.x)*0.5f,y+2};
@@ -680,6 +680,17 @@ public:
         int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());
         if (key>=VK_MBUTTON && key<=0xfe && key!=VK_F9 && !(key>=VK_LSHIFT && key<=VK_RMENU)) startKey=key;
         showPrices=GetPrivateProfileIntW(L"Roller",L"ShowPrices",0,file.c_str())==1;
+        wchar_t league[256]{};
+        GetPrivateProfileStringW(L"Roller",L"TradeLeague",L"",league,256,file.c_str());
+        market.select(winrt::to_string(league));
+        if (!market.task.valid()) market.budget.load(file.parent_path()/L"trade-budget.dat");
+        proxyMode=GetPrivateProfileIntW(L"Roller",L"ProxyMode",0,file.c_str());
+        wchar_t proxies[514]{};
+        GetPrivateProfileStringW(L"Roller",L"TradeProxy",L"",proxies,514,file.c_str());
+        auto text=winrt::to_string(proxies);
+        strcpy_s(proxyText,text.size()<sizeof(proxyText)?text.c_str():"");
+        market.configure(proxyMode,proxyText);
+        if (proxyMode<0 || proxyMode>3) proxyMode=0;
         loadJournal();
     }
     void SaveSettings() override {
@@ -689,12 +700,16 @@ public:
         std::filesystem::create_directories(folder,ec);
         auto file=folder/L"roller.ini";
         if (ec || !WritePrivateProfileStringW(L"Roller",L"StartKey",std::to_wstring(startKey).c_str(),file.c_str()) ||
+            !WritePrivateProfileStringW(L"Roller",L"ProxyMode",std::to_wstring(market.mode).c_str(),file.c_str()) ||
+            !WritePrivateProfileStringW(L"Roller",L"TradeProxy",winrt::to_hstring(market.addresses).c_str(),file.c_str()) ||
+            !WritePrivateProfileStringW(L"Roller",L"TradeLeague",winrt::to_hstring(market.league).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"ShowPrices",showPrices?L"1":L"0",file.c_str()))
             status="Не удалось сохранить настройки. Они действуют до перезапуска";
     }
-    void OnDisable() override { stop("Отключено"); }
+    void OnDisable() override { stop("Отключено"); market.stop(); market.finish(GetTickCount64()); }
     void DrawUI() override {
         auto now=GetTickCount64();
+        if (phase==Idle) market.finish(now);
         if (phase==Idle && ownsShift && !releaseShift()) return;
         if (!ctx()->ImGuiContext) {
             if (phase!=Idle) stop("Окно Fixer недоступно");
@@ -730,6 +745,8 @@ public:
             next=now+(phase==Idle?(showPrices?150:750):timing[speed].poll);
             refresh();
             if (phase!=Idle) advance(window,now);
+            else if (showPrices && active && (market.leagues.empty() || (funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid)))
+                market.update(belts,rules,now);
         }
         if (showPrices && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
     }
@@ -764,7 +781,50 @@ public:
         if (!status.empty()) ImGui::TextWrapped("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
 
         if (ImGui::Checkbox("Показывать цену",&showPrices)) SaveSettings();
-        if (showPrices) ImGui::TextWrapped("xxx — нет доступа к предложениям трейда PoE 2. Наведите на цену для проверки фильтра.");
+        if (showPrices) {
+            if (!market.leagues.empty() && ImGui::BeginCombo("Лига трейда",market.league.c_str())) {
+                for (auto& league:market.leagues) if (ImGui::Selectable(league.c_str(),league==market.league)) {
+                    market.select(league);
+                    SaveSettings();
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::TreeNode("Подключение к трейду")) {
+                ImGui::Combo("Маршрут",&proxyMode,"Системный\0Только прокси\0Резерв при сбое\0По кругу (Round Robin)\0");
+                if (proxyMode) {
+                    ImGui::InputText("Прокси",proxyText,sizeof(proxyText));
+                    ImGui::TextWrapped("Через запятую. SOCKS5: host:port, HTTP: http://host:port. Без паролей.");
+                    if (proxyMode==2) ImGui::TextWrapped("Сначала системный маршрут. При сетевой ошибке переходим на следующий.");
+                    if (proxyMode==3) ImGui::TextWrapped("Системный маршрут и прокси по очереди. Один пояс — один маршрут.");
+                }
+                if (pricing::routes(proxyMode,proxyText)) {
+                    if (ImGui::Button("Применить подключение")) {
+                        market.configure(proxyMode,proxyText);
+                        SaveSettings();
+                    }
+                } else ImGui::TextWrapped("Проверьте адрес и порт (1–65535)");
+                auto tick=GetTickCount64();
+                for (size_t i=0;i<market.pool.size();++i) {
+                    const auto& h=market.health[i];
+                    const auto& route=market.pool[i];
+                    std::string info=h.checked?(h.success?"Доступен":"Ошибка"):"Не проверен";
+                    if (h.retryAt>tick) info="Повтор через "+std::to_string((h.retryAt-tick+999)/1000)+" с";
+                    else if (h.retryAt) info="Готов к повтору";
+                    if (market.task.valid() && !market.changed && market.cursor==i) info="Запрос";
+                    if (h.checked) info+=" · "+std::to_string(h.elapsed)+" мс";
+                    ImGui::TextWrapped("%s%s: %s",i==market.cursor?"> ":"",route.empty()?"Системный":route.c_str(),info.c_str());
+                }
+                ImGui::TreePop();
+            }
+            auto t=pricing::Budget::now();
+            auto end=market.budget.until(t);
+            ImGui::TextDisabled("Поиски плагина: %u/20 за 5 мин, %u/450 за 6 ч",market.budget.used(t,300),market.budget.used(t,21600));
+            if (market.budget.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
+            if (market.pool.empty()) ImGui::TextWrapped("Поиск выключен: проверьте настройки подключения");
+            else if (end>t) ImGui::TextWrapped("%s: пауза %llu:%02llu",market.error.empty()?"Бюджет трейда":market.error.c_str(),(end-t)/60,(end-t)%60);
+            else if (!market.error.empty()) ImGui::TextWrapped("%s. Повтор автоматически.",market.error.c_str());
+            else ImGui::TextDisabled("... — поиск, xxx — нет цены в Divine");
+        }
         int toRoll=0, toKeep=0;
         for (auto& b:belts) {
             if (!b.readable || !b.eligible) continue;
@@ -913,10 +973,11 @@ public:
                     }
                     if (showPrices) {
                         ImGui::TableSetColumnIndex(5);
-                        ImGui::TextUnformatted(market.label(belt,GetTickCount64()).c_str());
+                        ImGui::TextUnformatted(priceLabel(belt,GetTickCount64()).c_str());
                         if (ImGui::IsItemHovered()) {
                             auto filter=pricing::filterFor(belt.values,belt.effect);
-                            if (filter) ImGui::SetTooltip("%s\nДубли: %d | Эффект от %d%% | Слоты чармов от %d\nМинимум в Divine Orb",
+                            if (rules.decide(belt.values)==Roll) ImGui::SetTooltip("Пояс исключён — цена не запрашивается");
+                            else if (filter && belt.eligible && belt.readable) ImGui::SetTooltip("%s\nДубли: %d | Эффект от %d%% | Слоты чармов от %d\nМинимум в Divine Orb",
                                 describeValues(filter->group.ids.data(),4-filter->group.duplicates).c_str(),
                                 filter->group.duplicates,filter->effectMin,filter->charmMin);
                             else ImGui::SetTooltip("Недостаточно данных о Legacy или усилении");
@@ -1011,4 +1072,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.1","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")

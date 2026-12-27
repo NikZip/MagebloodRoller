@@ -1,0 +1,241 @@
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "PriceRules.h"
+#include "TradeBudget.h"
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
+#include <winhttp.h>
+#include <future>
+#include <memory>
+#include <string>
+#include <cmath>
+#pragma comment(lib,"winhttp.lib")
+#pragma comment(lib,"runtimeobject.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"oleaut32.lib")
+
+namespace pricing {
+using Json=winrt::Windows::Data::Json::JsonObject;
+using Array=winrt::Windows::Data::Json::JsonArray;
+inline std::string tradeBody(const Filter& f) {
+    std::string required=R"({"id":"implicit.stat_1416292992","value":{"min":)"+std::to_string(f.charmMin)+"}}";
+    if (f.effectMin) required+=R"(,{"id":"explicit.stat_3874491706","value":{"min":)"+std::to_string(f.effectMin)+"}}";
+    std::string count;
+    int d=f.group.duplicates;
+    for (int id:f.group.ids) {
+        if (id<0) break;
+        auto base=R"({"id":"explicit.stat_264262054|)"+std::to_string(id)+R"(","value":{)";
+        required+=","+base+(d==3?"\"min\":4":"")+"}}";
+        if (d==1 || d==2) {
+            if (!count.empty()) count+=",";
+            count+=base+"\"min\":1}},"+base+"\"min\":2}},"+base+(d==1?"\"max\":2}}":"\"min\":3}}");
+        }
+    }
+    auto stats=R"({"type":"and","filters":[)"+required+"]}";
+    if (!count.empty()) stats+=R"(,{"type":"count","value":{"min":)"+std::to_string(d==1?7:4)+R"(},"filters":[)"+count+"]}";
+    return R"({"query":{"status":{"option":"securable"},"name":"Mageblood","type":"Utility Belt","stats":[)"+stats+R"(],"filters":{"trade_filters":{"filters":{"price":{"option":"divine"}}}}},"sort":{"price":"asc"}})";
+}
+inline std::wstring encode(std::string_view s) {
+    std::wstring out;
+    for (unsigned char c:s) {
+        if ((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_') out+=c;
+        else {out+=L'%'; out+=L"0123456789ABCDEF"[c>>4];out+=L"0123456789ABCDEF"[c&15];}
+    }
+    return out;
+}
+struct Reply {
+    std::vector<std::string> leagues;
+    std::optional<double> amount;
+    std::string error;
+    unsigned delay=4000;
+    bool offline=false;
+    uint64_t elapsed=0;
+};
+}
+#include "TradeProxy.h"
+namespace pricing {
+struct Client {
+    std::string proxy;
+    using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
+    Reply& reply;
+    Handle session{WinHttpOpen(L"MagebloodRoller/0.5.1 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
+    Json request(std::wstring path,std::string body={}) {
+        if (!proxy.empty()) {
+            auto json=Json::Parse(winrt::to_hstring(proxyRequest(reply,proxy,path,body)));
+            if (json.HasKey(L"error")) throw std::runtime_error("Ошибка поиска на трейде");
+            return json;
+        }
+        Handle req{WinHttpOpenRequest(server.get(),body.empty()?L"GET":L"POST",(L"/api/trade2/"+path).c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle};
+        DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES;
+        if (!req || !WinHttpSetOption(req.get(),WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof(flags)) ||
+            !WinHttpSetTimeouts(req.get(),3000,3500,3500,5000) ||
+            !WinHttpSendRequest(req.get(),L"Accept: application/json\r\nContent-Type: application/json\r\n",-1,body.empty()?nullptr:body.data(),DWORD(body.size()),DWORD(body.size()),0) ||
+            !WinHttpReceiveResponse(req.get(),nullptr)) {
+            auto err=GetLastError();
+            reply.offline=err==ERROR_WINHTTP_TIMEOUT || err==ERROR_WINHTTP_CANNOT_CONNECT || err==ERROR_WINHTTP_NAME_NOT_RESOLVED || err==ERROR_WINHTTP_CONNECTION_ERROR;
+            throw std::runtime_error("Трейд недоступен");
+        }
+        DWORD code=0,size=sizeof(code);
+        WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&code,&size,nullptr);
+        if (code!=200) {
+            DWORD retry=0;size=sizeof(retry);
+            WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_RETRY_AFTER|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&retry,&size,nullptr);
+            checkStatus(reply,code,retry);
+        }
+        wchar_t limits[512]{},state[512]{};
+        size=sizeof(limits);
+        if (WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_CUSTOM,L"X-Rate-Limit-Ip",limits,&size,nullptr)) {
+            size=sizeof(state);
+            if (WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_CUSTOM,L"X-Rate-Limit-Ip-State",state,&size,nullptr)) {
+                pricing::limits(reply,limits,state);
+            }
+        }
+        std::string data;
+        char buffer[8192];DWORD n;
+        do {
+            if (!WinHttpReadData(req.get(),buffer,sizeof(buffer),&n) || data.size()+n>4194304) throw std::runtime_error("Ошибка чтения трейда");
+            data.append(buffer,n);
+        } while (n);
+        auto json=Json::Parse(winrt::to_hstring(data));
+        if (json.HasKey(L"error")) throw std::runtime_error("Ошибка поиска на трейде");
+        return json;
+    }
+};
+inline std::optional<double> cheapest(const Array& rows) {
+    std::optional<double> best;
+    for (const auto& row:rows) {
+        if (row.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+        auto entry=row.GetObject();
+        if (entry.GetNamedBoolean(L"gone",false)) continue;
+        auto price=entry.GetNamedObject(L"listing").GetNamedObject(L"price",nullptr);
+        if (!price || price.GetNamedString(L"currency",L"")!=L"divine") continue;
+        double v=price.GetNamedNumber(L"amount",0);
+        if (v>0 && std::isfinite(v) && (!best || v<*best)) best=v;
+    }
+    return best;
+}
+inline Reply lookup(std::string league,Filter filter,std::string route) {
+    Reply r;
+    auto started=GetTickCount64();
+    try {
+        winrt::init_apartment();
+        struct Exit { ~Exit(){winrt::clear_factory_cache();winrt::uninit_apartment();} } exit;
+        Client c{std::move(route),r};
+        if (league.empty()) {
+            for (auto v:c.request(L"data/leagues").GetNamedArray(L"result")) {
+                auto obj=v.GetObject();
+                if (obj.GetNamedString(L"realm",L"poe2")==L"poe2") r.leagues.push_back(winrt::to_string(obj.GetNamedString(L"id")));
+            }
+            if (r.leagues.empty()) throw std::runtime_error("Нет списка лиг");
+            r.delay=0;
+        } else {
+            auto search=c.request(L"search/"+encode(league),tradeBody(filter));
+            auto ids=search.GetNamedArray(L"result");
+            std::wstring list;
+            for (unsigned i=0;i<ids.Size() && i<10;++i) {
+                if (i) list+=L',';
+                list+=encode(winrt::to_string(ids.GetStringAt(i)));
+            }
+            if (!list.empty()) {
+                auto query=encode(winrt::to_string(search.GetNamedString(L"id")));
+                auto rows=c.request(L"fetch/"+list+L"?query="+query).GetNamedArray(L"result");
+                r.amount=cheapest(rows);
+            }
+        }
+    } catch (const std::runtime_error& e) { r.error=e.what(); }
+      catch (...) { r.error="Не удалось прочитать ответ трейда"; }
+    if (!r.error.empty()) r.delay=(std::max)(30000u,r.delay);
+    r.elapsed=GetTickCount64()-started;
+    return r;
+}
+struct Market {
+    struct Quote {Filter filter;std::optional<double> amount;uint64_t expires;};
+    std::vector<Quote> cache;
+    std::string league,error,pendingLeague;
+    std::vector<std::string> leagues;
+    Filter pending{};
+    std::future<Reply> task;
+    uint64_t next=0;
+    Budget budget;
+    int mode=0;
+    std::string addresses;
+    Routes pool{""};
+    struct Health { uint64_t elapsed=0,retryAt=0; bool checked=false,success=false; };
+    std::vector<Health> health{Health{}};
+    size_t cursor=0;
+    bool available(uint64_t now) {
+        for (size_t i=0;i<pool.size();++i) {
+            if (health[cursor].retryAt<=now) return true;
+            cursor=(cursor+1)%pool.size();
+        }
+        return false;
+    }
+    bool changed=false;
+    void configure(int value,std::string text) {
+        mode=value;
+        pool=routes(mode,text).value_or(Routes{});
+        if (routes(1,text)) addresses=std::move(text);
+        else if (mode) addresses.clear();
+        cursor=0;
+        health.assign(pool.size(),Health{});
+        changed=task.valid();
+    }
+    void stop(){if(task.valid()) task.wait();}
+    void finish(uint64_t now) {
+        if (!task.valid() || task.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        auto r=task.get();
+        if (!changed && !pool.empty()) {
+            health[cursor]={r.elapsed,r.offline?now+30000:0,true,r.error.empty()};
+            if (r.offline || (r.error.empty() && mode==3 && !pendingLeague.empty())) {
+                cursor=(cursor+1)%pool.size();
+                if (available(now) && r.offline && r.delay==30000) r.delay=4000;
+            }
+        }
+        changed=false;
+        next=now+r.delay;error=r.error;
+        if (r.delay>4000) {
+            budget.pause=Budget::now()+(r.delay+999)/1000;
+            budget.save();
+        }
+        if (!error.empty()) return;
+        if (pendingLeague.empty()) {
+            leagues=std::move(r.leagues);
+            if (std::ranges::find(leagues,league)==leagues.end()) {
+                auto it=std::ranges::find_if(leagues,[](auto& l){return l!="Standard" && l!="Hardcore" && !l.starts_with("HC ");});
+                select(it==leagues.end()?leagues.front():*it);
+            }
+        } else if (pendingLeague==league) cache.push_back({pending,r.amount,now+600000});
+    }
+    void select(std::string value){league=std::move(value);cache.clear();error.clear();}
+    const Quote* find(const Filter& f,uint64_t now) const {
+        for (auto& q:cache) if (q.filter==f && now<q.expires) return &q;
+        return nullptr;
+    }
+    std::optional<double> price(const Filter& f,uint64_t now) const {
+        auto q=find(f,now);return q?q->amount:std::nullopt;
+    }
+    template<class Belts> void update(const Belts& belts,const roller::Rules& rules,uint64_t now) {
+        finish(now);
+        if (task.valid() || now<next || budget.until(Budget::now()) || !available(now)) return;
+        std::erase_if(cache,[&](auto& q){return q.expires<=now;});
+        pendingLeague=leagues.empty()?"":league;
+        if (!pendingLeague.empty()) {
+            bool found=false;
+            for (auto& b:belts) {
+                if (!b.eligible || !b.readable || rules.decide(b.values)!=roller::Keep) continue;
+                auto f=filterFor(b.values,b.effect);
+                if (f && !find(*f,now)) {pending=*f;found=true;break;}
+            }
+            if (!found) return;
+            budget.reserve();
+            budget.save();
+        }
+        try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pool[cursor]);}
+        catch (...) {error="Не удалось запустить поиск";next=now+30000;}
+    }
+};
+}
