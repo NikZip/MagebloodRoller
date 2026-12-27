@@ -55,7 +55,7 @@ inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std:
     if (!count || count>=MAX_PATH) throw std::runtime_error("Не найдена системная папка Windows");
     auto exe=std::wstring(folder)+L"\\curl.exe";
     auto cmd=L"\""+exe+L"\" -q -s -i --suppress-connect-headers --connect-timeout 5 --max-time 12 --noproxy \"\" --proxy "+
-        std::wstring(proxy.begin(),proxy.end())+L" -A \"MagebloodRoller/0.5.2 (+https://github.com/NikZip/MagebloodRoller)\" -H \"Accept: application/json\" ";
+        std::wstring(proxy.begin(),proxy.end())+L" -A \"MagebloodRoller/0.5.3 (+https://github.com/NikZip/MagebloodRoller)\" -H \"Accept: application/json\" ";
     if (!body.empty()) {
         cmd+=L"-H \"Content-Type: application/json\" --data-binary \"";
         for (auto c:body) {if (c=='"') cmd+=L'\\';cmd+=c;}

@@ -61,7 +61,7 @@ struct Client {
     std::string proxy;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
-    Handle session{WinHttpOpen(L"MagebloodRoller/0.5.2 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle session{WinHttpOpen(L"MagebloodRoller/0.5.3 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
     Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
@@ -215,8 +215,18 @@ struct Market {
         for (auto& q:cache) if (q.filter==f && now<q.expires) return &q;
         return nullptr;
     }
+    Filter resolve(Filter f,uint64_t now) const {
+        if (f.exact && f.effectMin<50) {
+            auto q=find(f,now);
+            if (q && !q->amount) {
+                ++f.effectMin;
+                f.exact=false;
+            }
+        }
+        return f;
+    }
     std::optional<double> price(const Filter& f,uint64_t now) const {
-        auto q=find(f,now);return q?q->amount:std::nullopt;
+        auto q=find(resolve(f,now),now);return q?q->amount:std::nullopt;
     }
     template<class Belts> void update(const Belts& belts,const roller::Rules& rules,uint64_t now) {
         finish(now);
@@ -229,7 +239,9 @@ struct Market {
                 if (!b.eligible || !b.readable || rules.decide(b.values,b.effect)!=roller::Keep) continue;
                 for (bool exact:{false,true}) {
                     auto f=filterFor(b.values,b.effect,exact);
-                    if (f && !find(*f,now)) {pending=*f;found=true;break;}
+                    if (!f) continue;
+                    auto target=resolve(*f,now);
+                    if (!find(target,now)) {pending=target;found=true;break;}
                 }
                 if (found) break;
             }

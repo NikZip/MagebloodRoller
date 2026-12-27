@@ -262,7 +262,7 @@ class Roller final : public PluginSDK::Plugin {
         if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) return "—";
         auto filter=pricing::filterFor(belt.values,belt.effect,exact);
         if (!filter) return "xxx";
-        auto quote=market.find(*filter,now);
+        auto quote=market.find(market.resolve(*filter,now),now);
         if (!quote) return market.error.empty()?"...":"xxx";
         return quote->amount?formatAmount(*quote->amount):"xxx";
     }
@@ -808,7 +808,7 @@ public:
 
         if (ImGui::Checkbox("Показывать цену",&showPrices)) SaveSettings();
         if (showPrices) {
-            ImGui::TextWrapped("Div: слева жёлтым — от эффекта минус 3 п. п. (без дублей — любой), справа зелёным — точный процент.");
+            ImGui::TextWrapped("Div: слева жёлтым — от эффекта минус 3 п. п. (без дублей — любой), справа зелёным — точный процент, если нет лотов — выше.");
             if (!market.leagues.empty() && ImGui::BeginCombo("Лига трейда",market.league.c_str())) {
                 for (auto& league:market.leagues) if (ImGui::Selectable(league.c_str(),league==market.league)) {
                     market.select(league);
@@ -1016,9 +1016,10 @@ public:
                             auto filter=pricing::filterFor(belt.values,belt.effect,exact);
                             ImGui::TextColored(exact?ImVec4(0.3f,1,0.43f,1):ImVec4(1,0.88f,0.18f,1),"%s",priceLabel(belt,GetTickCount64(),exact).c_str());
                             if (ImGui::IsItemHovered()) {
+                                if (filter) *filter=market.resolve(*filter,GetTickCount64());
                                 if (filter) ImGui::SetTooltip("%s\nДубли: %d | Эффект %s %d%% | Слоты чармов от %d\nМинимум в Divine Orb",
                                     describeValues(filter->group.ids.data(),4-filter->group.duplicates).c_str(),
-                                    filter->group.duplicates,exact?"ровно":"от",filter->effectMin,filter->charmMin);
+                                    filter->group.duplicates,filter->exact?"ровно":"от",filter->effectMin,filter->charmMin);
                                 else ImGui::SetTooltip("Недостаточно данных о Legacy или усилении");
                             }
                         }
@@ -1112,4 +1113,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.2","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.5.3","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
