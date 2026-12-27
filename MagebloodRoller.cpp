@@ -116,7 +116,7 @@ bool sendMouse(HWND window,POINT p,MouseAction action) {
 }
 
 class Roller final : public PluginSDK::Plugin {
-    enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, AimBelt, Apply, Wait } phase=Idle;
+    enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, HoldShift, AimBelt, Apply, Wait } phase=Idle;
     Rules rules;
     int startKey=VK_F8;
     int completed=0, planned=0;
@@ -133,7 +133,24 @@ class Roller final : public PluginSDK::Plugin {
     uintptr_t stack=0, storage=0;
     POINT origin{}, destination{};
     int speed=1;
-    static constexpr int delayMs[]={450,250,125};
+    struct Timing { int hover, select, poll; };
+    static constexpr Timing timing[]={{80,100,33},{40,50,24},{25,35,16}};
+    bool ownsShift=false;
+    int stackCount=0, orbX=0, orbY=0;
+    static bool shiftEvent(bool down) {
+        INPUT event{};
+        event.type=INPUT_KEYBOARD;
+        event.ki.wVk=VK_LSHIFT;
+        event.ki.dwFlags=down?0:KEYEVENTF_KEYUP;
+        return SendInput(1,&event,sizeof(INPUT))==1;
+    }
+    bool releaseShift() {
+        if (ownsShift && shiftEvent(false)) ownsShift=false;
+        return !ownsShift;
+    }
+    bool shiftActive() const {
+        return ownsShift && (GetAsyncKeyState(VK_LSHIFT)&0x8000);
+    }
     Legacy original{};
     std::vector<Target> queue;
     std::vector<Belt> belts;
@@ -187,7 +204,8 @@ class Roller final : public PluginSDK::Plugin {
         }
     }
     void stop(std::string why) {
-        if (phase==AimBelt || phase==Apply || phase==Wait) why+=". Проверьте курсор: снимите сферу правой кнопкой";
+        if (phase==HoldShift || phase==AimBelt || phase==Apply || phase==Wait) why+=". Проверьте курсор";
+        if (!releaseShift()) why+=". Нажмите и отпустите левый Shift";
         noticeUntil=GetTickCount64()+6000; phase=Idle; status=why; queue.clear();
     }
     void requestStart(bool fromButton) {
@@ -205,7 +223,7 @@ class Roller final : public PluginSDK::Plugin {
     void refresh() {
         auto& inv=ctx()->Inventory;
         funds[Bag]=wallet(inv.ReadSnapshot(1)); funds[Stash]={}; tab=-1;
-        auto tabs=ctx()->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
+        auto tabs=mode==Bag && phase!=Idle ? PluginSDK::StashTabList{} : ctx()->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
         if (tabs.Status>=0) for (auto& t:tabs.Tabs) if (t.IsActive==1) tab=t.Index;
         if (tab>=0) for (auto& v:inv.GetAll()) {
             auto name=inv.GetName(v.InventoryId);
@@ -221,10 +239,13 @@ class Roller final : public PluginSDK::Plugin {
             funds[Stash]=std::move(w);
         }
         belts.clear();
-        for (auto& i:funds[Bag].snap.Value.Items) if (i.Address && (i.UniqueName=="Mageblood" || i.UniqueName=="Волшебная кровь"))
-            belts.push_back(inspect(i,inv.ReadItemMods(i.Address)));
+        for (auto& i:funds[Bag].snap.Value.Items) {
+            if (!queue.empty() && (i.SlotX!=queue.front().x || i.SlotY!=queue.front().y)) continue;
+            if (i.Address && (i.UniqueName=="Mageblood" || i.UniqueName=="Волшебная кровь"))
+                belts.push_back(inspect(i,inv.ReadItemMods(i.Address)));
+        }
         std::ranges::sort(belts,{},[](const Belt& b){return std::pair(b.target.y,b.target.x);});
-        inv.Scan(-1);
+        inv.Scan(mode==Bag && phase!=Idle?1:-1);
     }
     void advance(HWND window,uint64_t now) {
         auto& bag=funds[Bag].snap;
@@ -259,13 +280,19 @@ class Roller final : public PluginSDK::Plugin {
             phase=Select;
             if (rules.decide(result->values)!=Roll) finishBelt(now);
             if (!queue.empty() && limit>0 && spent>=limit) return stop("Лимит исчерпан");
+            if (queue.empty() || stackCount==1 || !w.total) {
+                if (!releaseShift()) return stop("Не удалось отпустить Shift");
+                next=now+timing[speed].select;
+            } else if (w.stack.StackCount!=stackCount-1 || w.stack.SlotX!=orbX || w.stack.SlotY!=orbY) {
+                return stop("Изменилась выбранная стопка Divine Orb");
+            }
             stamp=bag.ScanStamp;
             deadline=now+10000;
             return;
         }
         auto b=std::ranges::find(belts,queue.front(),&Belt::target);
         if (b==belts.end() || !b->eligible || rules.decide(b->values)==roller::Unknown) return stop("Цель изменилась или недоступна");
-        if (phase==Apply || phase==AimBelt || phase==ChooseOrb) {
+        if (phase==Apply || phase==AimBelt || phase==HoldShift || phase==ChooseOrb) {
             auto& w=funds[selected];
             if (selected==Stash && tab!=lockedTab) return stop("Вкладка изменилась");
             if (!w.snap.Ready || w.snap.Value.Address!=storage || w.snap.AreaChangeCounter!=area) return stop("Источник недоступен");
@@ -277,7 +304,9 @@ class Roller final : public PluginSDK::Plugin {
         POINT target{};
         if (item==bag.Value.Items.end() || !center(window,bag,*item,target)) return stop("Пояс не виден");
         if (phase==Select) {
-            selected=source(mode,funds[Bag].total,funds[Stash].total,spent,limit);
+            int chosen=source(mode,funds[Bag].total,funds[Stash].total,spent,limit);
+            if (ownsShift && chosen!=selected) return stop("Источник валюты изменился");
+            selected=chosen;
             if (selected<0) return stop("Нет доступных Divine Orb или исчерпан лимит");
             auto& w=funds[selected];
             POINT from{};
@@ -286,11 +315,22 @@ class Roller final : public PluginSDK::Plugin {
                 if (lockedTab>=0 && tab!=lockedTab) return stop("Вкладка сменилась");
                 lockedTab=tab;
             }
+            if (ownsShift && (!shiftActive() || !cursorAt(destination) || storage!=w.snap.Value.Address ||
+                w.total!=amount-1 || w.stack.StackCount!=stackCount-1 || w.stack.SlotX!=orbX || w.stack.SlotY!=orbY))
+                return stop("Позиция курсора или стопка изменилась");
+            bool samePoint=target.x==destination.x && target.y==destination.y;
+            stackCount=w.stack.StackCount; orbX=w.stack.SlotX; orbY=w.stack.SlotY;
             stack=w.stack.Address; storage=w.snap.Value.Address; amount=w.total; original=b->values;
             counter=bag.Value.ServerRequestCounter; destination=target; origin=from;
             if (from.x==target.x && from.y==target.y) return stop("Координаты сферы и пояса совпали");
-            if (!sendMouse(window,origin,MouseAction::Hover)) return stop("Не удалось навести курсор на сферу");
-            phase=ChooseOrb; status="Наведение на Divine Orb";
+            if (ownsShift) {
+                if (!samePoint && !sendMouse(window,target,MouseAction::Hover)) return stop("Не удалось перейти к следующему поясу");
+                phase=Apply; status="Следующий ролл";
+                if (samePoint) { next=now; return; }
+            } else {
+                if (!sendMouse(window,origin,MouseAction::Hover)) return stop("Не удалось навести курсор на сферу");
+                phase=ChooseOrb; status="Наведение на Divine Orb";
+            }
         } else {
             if (target.x!=destination.x || target.y!=destination.y) return stop("Пояс переместился");
             if (phase==ChooseOrb) {
@@ -299,22 +339,28 @@ class Roller final : public PluginSDK::Plugin {
                 if (!center(window,w.snap,w.stack,from) || from.x!=origin.x || from.y!=origin.y)
                     return stop("Стопка сфер переместилась");
                 if (!sendMouse(window,origin,MouseAction::Right)) return stop("Не удалось выбрать сферу");
-                phase=AimBelt; status="Выбор Divine Orb";
+                phase=HoldShift; status="Выбор Divine Orb";
+            } else if (phase==HoldShift) {
+                if (!cursorAt(origin) || GetForegroundWindow()!=window || (GetAsyncKeyState(VK_SHIFT)&0x8000) || !shiftEvent(true))
+                    return stop("Не удалось зажать Shift");
+                ownsShift=true; phase=AimBelt; status="Удержание Shift";
             } else if (phase==AimBelt) {
                 if (!cursorAt(origin) || !sendMouse(window,target,MouseAction::Hover)) return stop("Не удалось навести курсор на пояс");
                 phase=Apply; status="Наведение на Mageblood";
             } else if (phase==Apply) {
-                if (!sendMouse(window,target,MouseAction::Left)) return stop("Применение прервано");
+                if (!shiftActive() || !sendMouse(window,target,MouseAction::Left)) return stop("Применение прервано");
                 receipt={};
                 phase=Wait; status="Ожидание результата ролла";
             }
         }
         stamp=bag.ScanStamp; currencyStamp=funds[selected].snap.ScanStamp;
         auto sentAt=GetTickCount64();
-        next=sentAt+delayMs[speed];
+        const auto& t=timing[speed];
+        next=sentAt+(phase==Wait?t.poll:phase==HoldShift || phase==AimBelt?t.select:t.hover);
         deadline=sentAt+(phase==Wait?10000:3500);
     }
 public:
+    ~Roller() override { releaseShift(); }
     const char* GetName() const override { return "Mageblood Roller"; }
     void OnEnable(bool) override {
         startHeld=true;
@@ -334,7 +380,11 @@ public:
     void OnDisable() override { stop("Отключено"); }
     void DrawUI() override {
         auto now=GetTickCount64();
-        if (!ctx()->ImGuiContext) return;
+        if (phase==Idle && ownsShift && !releaseShift()) return;
+        if (!ctx()->ImGuiContext) {
+            if (phase!=Idle) stop("Окно Fixer недоступно");
+            return;
+        }
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         bool capture=PluginUi::IsCapturingHotkey();
         bool held=startKey && (GetAsyncKeyState(startKey)&0x8000);
@@ -348,7 +398,8 @@ public:
             if (!active) return stop("Игра не в фокусе. Вернитесь в игру и запустите снова");
             if (ctx()->Game.IsMenuVisible()) return stop("Закройте меню Fixer и повторите запуск горячей клавишей");
             if (phase==Countdown) start();
-            for (int key:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LBUTTON,VK_RBUTTON}) if (GetAsyncKeyState(key)&0x8000) return stop("Вмешательство пользователя");
+            if (ownsShift ? !shiftActive() : (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0) return stop("Изменилось состояние Shift");
+            for (int key:{VK_RSHIFT,VK_CONTROL,VK_MENU,VK_LBUTTON,VK_RBUTTON}) if (GetAsyncKeyState(key)&0x8000) return stop("Вмешательство пользователя");
             if (now>deadline) return stop("Таймаут: "+status);
         }
         if ((phase!=Idle || now<noticeUntil) && active && !ctx()->Game.IsMenuVisible()) {
@@ -360,7 +411,7 @@ public:
             draw->AddText({22,88},IM_COL32(255,230,155,255),line.c_str());
         }
         if (now<next || !ctx()->Game.IsInGame()) return;
-        next=now+(phase==Idle?750:250);
+        next=now+(phase==Idle?750:timing[speed].poll);
         refresh();
         if (phase!=Idle) advance(window,now);
     }
@@ -423,4 +474,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.2.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Roller","0.3.0","Nik","Sequential Mageblood rerolls with a shared Divine Orb budget.")
