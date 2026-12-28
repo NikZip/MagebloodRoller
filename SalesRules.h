@@ -28,7 +28,7 @@ constexpr SaleVerdict saleVerdict(const roller::Rules& rules, const history::Sal
     int cThrough=0,cRule=-1;
     for (int i=0;i<int(rules.combinations.size());++i) {
         const auto& combo=rules.combinations[i];
-        if (rules.containsAll(sale.legacy,combo) && combo.through>cThrough) { cThrough=combo.through; cRule=i; }
+        if (rules.containsAll(sale.legacy,combo,group->duplicates) && combo.through>cThrough) { cThrough=combo.through; cRule=i; }
     }
     SaleVerdict result;
     result.valid=true;
@@ -73,7 +73,7 @@ constexpr int comboGroupCount(const roller::Rules& rules, const roller::Combo& c
 
 constexpr bool groupCovered(const roller::Rules& rules, const roller::GroupRule& group) {
     for (const auto& combo:rules.combinations)
-        if (rules.containsAll(group.ids,combo) && combo.through>=group.through) return true;
+        if (rules.containsAll(group.ids,combo,group.duplicates) && combo.through>=group.through) return true;
     return false;
 }
 
@@ -82,9 +82,10 @@ constexpr int lowerCombosForSale(roller::Rules& rules, const history::Sale& sale
     if (!v.valid || (v.state==SaleState::Conflict && v.rule==-1 && v.groupRule==-1)) return 0;
     if (sale.effect<=25) return 0;
     const int newThrough=(std::min)(49,sale.effect-1);
+    const auto group=roller::groupOf(sale.legacy);   // валидность гарантирована saleVerdict
     int changed=0;
     for (auto& combo:rules.combinations)
-        if (rules.containsAll(sale.legacy,combo) && combo.through>=sale.effect) { combo.through=newThrough; ++changed; }
+        if (rules.containsAll(sale.legacy,combo,group->duplicates) && combo.through>=sale.effect) { combo.through=newThrough; ++changed; }
     return changed;
 }
 
@@ -92,8 +93,9 @@ constexpr int dropCombosForSale(roller::Rules& rules, const history::Sale& sale)
     const auto v=saleVerdict(rules,sale);
     if (!v.valid || (v.state==SaleState::Conflict && v.rule==-1 && v.groupRule==-1)) return 0;
     int removed=0;
+    const auto group=roller::groupOf(sale.legacy);   // валидность гарантирована saleVerdict
     for (auto it=rules.combinations.begin();it!=rules.combinations.end();) {
-        if (rules.containsAll(sale.legacy,*it)) { it=rules.combinations.erase(it); ++removed; }
+        if (rules.containsAll(sale.legacy,*it,group->duplicates)) { it=rules.combinations.erase(it); ++removed; }
         else ++it;
     }
     return removed;

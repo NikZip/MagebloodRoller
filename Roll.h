@@ -41,6 +41,7 @@ struct Combo {
     int through=50;
     std::array<int,4> ids{-1,-1,-1,-1};
     int size=0;
+    bool noDup=false;   // правило требует пояс без дублей
     constexpr bool valid() const {
         if (size<2 || size>4) return false;
         for (int i=0;i<size;++i) if (ids[i]<0) return false;
@@ -60,8 +61,9 @@ struct Rules {
         if (it==excluded.end()) excluded.push_back(id);
         else excluded.erase(it);
     }
-    constexpr bool containsAll(const Legacy& values,const Combo& combo) const {
+    constexpr bool containsAll(const Legacy& values,const Combo& combo,int duplicates) const {
         if (!combo.valid()) return false;
+        if (combo.noDup && duplicates>0) return false;
         std::array<bool,4> used{};
         for (int i=0;i<combo.size;++i) {
             bool found=false;
@@ -78,13 +80,13 @@ struct Rules {
             if (std::find(values.begin(),values.end(),id)!=values.end()) return Roll;
         int through=0;
         for (const auto& entry:groups) if (*group==entry) through=entry.through;
-        for (const auto& combo:combinations) if (containsAll(values,combo)) through=(std::max)(through,combo.through);
+        for (const auto& combo:combinations) if (containsAll(values,combo,group->duplicates)) through=(std::max)(through,combo.through);
         if (!through) return Keep;
         if (through==50) return Roll;
         if (effect<25 || effect>50) return Unknown;
         return effect<=through?Roll:Keep;
     }
-    constexpr bool addCombination(const std::vector<int>& input,int through=50) {
+    constexpr bool addCombination(const std::vector<int>& input,int through=50,bool noDup=false) {
         if (through<25 || through>50) return false;
         if (input.size()<2 || input.size()>4) return false;
         for (int id:input) if (id<0 || id>65535) return false;
@@ -94,7 +96,8 @@ struct Rules {
         combo.size=int(sorted.size());
         for (int i=0;i<combo.size;++i) combo.ids[i]=sorted[i];
         if (!combo.valid()) return false;
-        for (const auto& rule:combinations) if (rule.ids==combo.ids && rule.size==combo.size) return false;
+        combo.noDup=noDup;
+        for (const auto& rule:combinations) if (rule.ids==combo.ids && rule.size==combo.size && rule.noDup==combo.noDup) return false;
         combo.through=through;
         combinations.push_back(combo);
         return true;
@@ -198,5 +201,16 @@ static_assert([] {
         && !receipt.accept(3,20,bad,3,2,true) && !receipt.accept(3,20,bad,3,2,true)
         && receipt.accept(4,20,bad,3,2,true) && source(Bag,2,0,1,0)==Bag
         && !receipt.accept(5,21,good,2,1,true) && receipt.accept(6,21,good,2,1,true);
+}());
+// (k) noDup: {1,2} с noDup не покрывает пояс с дублями {1,1,2,3}, покрывает {1,2,3,4}.
+static_assert([] {
+    Rules rk;
+    if (!rk.addCombination({1,2},30,true)) return false;
+    if (!rk.combinations[0].noDup) return false;
+    Legacy dupBelt{1,1,2,3}, plainBelt{1,2,3,4};
+    if (rk.decide(dupBelt,30)!=Keep) return false;
+    if (rk.decide(plainBelt,30)!=Roll) return false;
+    if (!rk.addCombination({1,2},40)) return false;   // тот же состав без noDup — отдельное правило
+    return rk.combinations.size()==2;
 }());
 }
