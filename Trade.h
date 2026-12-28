@@ -61,7 +61,7 @@ struct Client {
     std::string proxy;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
-    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.6.0 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.6.1 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
     Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
@@ -118,7 +118,11 @@ inline std::optional<double> cheapest(const Array& rows) {
     }
     return best;
 }
-inline Reply lookup(std::string league,Filter filter,std::string route) {
+inline const std::string& baselineBody() {
+    static const std::string body=R"({"query":{"status":{"option":"securable"},"name":"Mageblood","type":"Utility Belt","stats":[{"type":"and","filters":[]}],"filters":{"trade_filters":{"filters":{"collapse":{"option":"true"},"indexed":{"option":"1day"}},"disabled":false},"type_filters":{"filters":{"category":{"option":"accessory.belt"},"rarity":{"option":"unique"}}},"misc_filters":{"filters":{"mutated":{"option":"false"},"corrupted":{"option":"false"},"mirrored":{"option":"false"},"sanctified":{"option":"false"},"twice_corrupted":{"option":"false"}},"disabled":false}}},"sort":{"price":"asc"}})";
+    return body;
+}
+inline Reply lookup(std::string league,Filter filter,std::string route,const std::string* body=nullptr) {
     Reply r;
     auto started=GetTickCount64();
     try {
@@ -133,7 +137,7 @@ inline Reply lookup(std::string league,Filter filter,std::string route) {
             if (r.leagues.empty()) throw std::runtime_error("Нет списка лиг");
             r.delay=0;
         } else {
-            auto search=c.request(L"search/"+encode(league),tradeBody(filter));
+            auto search=c.request(L"search/"+encode(league),body?*body:tradeBody(filter));
             auto ids=search.GetNamedArray(L"result");
             std::wstring list;
             for (unsigned i=0;i<ids.Size() && i<10;++i) {
@@ -155,6 +159,9 @@ inline Reply lookup(std::string league,Filter filter,std::string route) {
 struct Market {
     struct Quote {Filter filter;std::optional<double> amount;uint64_t expires;};
     std::vector<Quote> cache;
+    std::optional<double> base;
+    uint64_t baseNext=0;
+    std::future<Reply> baseTask;
     std::string league,error,pendingLeague;
     std::vector<std::string> leagues;
     Filter pending{};
@@ -241,6 +248,14 @@ struct Market {
     std::optional<double> price(const Filter& f,uint64_t now) const {
         auto q=find(resolve(f,now),now);return q?q->amount:std::nullopt;
     }
+    void finishBase(uint64_t now) {
+        if (!baseTask.valid() || baseTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        auto r=baseTask.get();
+        baseTask={};
+        if (!r.error.empty()) { baseNext=now+r.delay; return; }
+        if (r.amount) base=r.amount;
+        baseNext=now+600000;
+    }
     template<class Belts> void update(const Belts& belts,const roller::Rules& rules,uint64_t now) {
         finish(now);
         if (task.valid() || now<next) return;
@@ -249,6 +264,14 @@ struct Market {
         cursor=selected;
         std::erase_if(cache,[&](auto& q){return q.expires<=now;});
         pendingLeague=leagues.empty()?"":league;
+        if (!pendingLeague.empty() && now>=baseNext) {
+            finishBase(now);
+            if (baseTask.valid()) return;
+            try {baseTask=std::async(std::launch::async,[](std::string l,Filter f,std::string r,const std::string* b){return lookup(std::move(l),std::move(f),std::move(r),b);},std::move(pendingLeague),std::move(pending),pool[cursor],&baselineBody());}
+            catch (...) {baseNext=now+30000;}
+            return;
+        }
+        finishBase(now);
         if (!pendingLeague.empty()) {
             bool found=false;
             for (auto& b:belts) {
@@ -268,7 +291,7 @@ struct Market {
         dbgDispatch="dispatch route='"+pool[cursor]+"' league="+pendingLeague+
             " dups="+std::to_string(pending.group.duplicates)+" effectMin="+std::to_string(pending.effectMin)+
             " exact="+std::to_string(pending.exact)+" charms="+std::to_string(pending.charmMin);
-        try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pool[cursor]);}
+        try {task=std::async(std::launch::async,[](std::string l,Filter f,std::string r){return lookup(std::move(l),std::move(f),std::move(r));},std::move(pendingLeague),std::move(pending),pool[cursor]);}
         catch (...) {error="Не удалось запустить поиск";next=now+30000;}
     }
 };

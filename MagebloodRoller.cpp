@@ -22,6 +22,7 @@ struct Sale {
     std::string date;
     Legacy combo{};
     double amount=0;
+    double base=0;
     std::string unit;
 };
 struct Target {
@@ -170,6 +171,11 @@ std::string formatAmount(double value) {
     return text.empty()?"0":text;
 }
 std::string priceText(const Sale& sale) { return formatAmount(sale.amount)+" "+sale.unit; }
+std::string profitText(const Sale& sale) {
+    std::string out=priceText(sale);
+    if (sale.base>0 && sale.unit=="Divine Orb") out+=(sale.amount>=sale.base?" (+":" (")+formatAmount(sale.amount-sale.base)+" див)";
+    return out;
+}
 std::string todayText() {
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -394,7 +400,7 @@ class Roller final : public PluginSDK::Plugin {
         out<<std::setprecision(17);
         for (auto& sale:sales) {
             out<<"sale\t"<<sale.date; writeIds(sale.combo.data(),4);
-            out<<'\t'<<sale.amount<<'\t'<<sale.unit<<'\n';
+            out<<'\t'<<sale.amount<<'\t'<<sale.unit<<'\t'<<sale.base<<'\n';
         }
         out.close();
         if (!out || !MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
@@ -445,12 +451,13 @@ class Roller final : public PluginSDK::Plugin {
                 Legacy key{};
                 if (!parseLegacyKey(parts[1],key)) continue;
                 if (std::find(loadedMarks.begin(),loadedMarks.end(),key)==loadedMarks.end()) loadedMarks.push_back(key);
-            } else if (parts[0]=="sale" && parts.size()==5) {
+            } else if (parts[0]=="sale" && (parts.size()==5 || parts.size()==6)) {
                 Legacy key{};
-                double amount=0;
+                double amount=0,base=0;
                 if (!validText(parts[1],32) || !parseLegacyKey(parts[2],key) || !parseAmount(parts[3],amount) ||
                     !validText(parts[4],64)) continue;
-                loadedSales.push_back({parts[1],key,amount,parts[4]});
+                if (parts.size()==6 && !parseAmount(parts[5],base)) continue;
+                loadedSales.push_back({parts[1],key,amount,base,parts[4]});
             }
         }
         rules=std::move(loaded);
@@ -475,7 +482,7 @@ class Roller final : public PluginSDK::Plugin {
             if (!latest) latest=&sale;
             ++count;
         }
-        if (latest) return std::to_string(count)+" × · "+priceText(*latest);
+        if (latest) return std::to_string(count)+" × · "+profitText(*latest);
         return isMarked(key)?"Продаётся":"+ Отметить";
     }
     static bool shiftEvent(bool down) {
@@ -884,6 +891,8 @@ public:
                 }
                 ImGui::TreePop();
             }
+            if (market.base) ImGui::TextDisabled("База (мин нероковый Mageblood): %s div",formatAmount(*market.base).c_str());
+            else ImGui::TextDisabled("База (мин нероковый Mageblood): ...");
             if (market.store.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
             if (market.pool.empty()) ImGui::TextWrapped("Поиск выключен: проверьте настройки подключения");
             else if (!market.error.empty()) ImGui::TextWrapped("%s. Повтор автоматически.",market.error.c_str());
@@ -1088,7 +1097,7 @@ public:
                 if (!(std::isfinite(salePrice) && salePrice>0 && salePrice<=1e15)) {
                     saleNotice="Укажите цену больше нуля"; saleError=true;
                 } else {
-                    Sale sale{todayText(),saleCombo,salePrice,currencyName(saleUnit)};
+                    Sale sale{todayText(),saleCombo,salePrice,market.base?*market.base:0,currencyName(saleUnit)};
                     sales.insert(sales.begin(),sale);
                     salePrice=0; saleNotice="Продажа записана: "+priceText(sale); saleError=false;
                     saveJournal();
@@ -1110,7 +1119,7 @@ public:
             for (int i=0;i<int(sales.size());++i) {
                 ImGui::PushID(i);
                 auto& sale=sales[i];
-                ImGui::BulletText("%s  %s — %s",sale.date.c_str(),describeSorted(sale.combo).c_str(),priceText(sale).c_str());
+                ImGui::BulletText("%s  %s — %s",sale.date.c_str(),describeSorted(sale.combo).c_str(),profitText(sale).c_str());
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Удалить")) removeSale=i;
                 ImGui::PopID();
@@ -1150,4 +1159,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.0","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.1","Nik","Automated rerolls with budget controls.")
