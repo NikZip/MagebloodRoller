@@ -546,6 +546,7 @@ class Roller final : public PluginSDK::Plugin {
     int groupSort=0,groupFilter=0;
     bool comboPicked[16]={};
     int comboThrough=30;
+    bool comboNoDup=false;
     bool threshold(int& value) {
         ImGui::SetNextItemWidth(100.0f);
         std::string label=value==50?"Все %":"До "+std::to_string(value)+"%";
@@ -622,7 +623,8 @@ class Roller final : public PluginSDK::Plugin {
         }
         for (auto& combo:rules.combinations) {
             out<<"combo"; writeIds(combo.ids.data(),combo.size);
-            if (combo.through!=50) out<<'\t'<<combo.through;
+            if (combo.noDup) out<<'\t'<<combo.through<<'\t'<<1;
+            else if (combo.through!=50) out<<'\t'<<combo.through;
             out<<'\n';
         }
         out.close();
@@ -653,7 +655,7 @@ class Roller final : public PluginSDK::Plugin {
             auto parts=splitTabs(line);
             if (parts.empty()) continue;
             int through=50;
-            if ((parts[0]=="group" || parts[0]=="combo") && parts.size()==3 &&
+            if ((parts[0]=="group" || parts[0]=="combo") && (parts.size()==3 || (parts[0]=="combo" && parts.size()==4)) &&
                 (!parseInteger(parts[2],through) || through<25 || through>50)) return false;
             if (parts[0]=="excluded") {
                 std::vector<int> ids;
@@ -673,7 +675,10 @@ class Roller final : public PluginSDK::Plugin {
                 if (!loaded.excludeGroup(values,through)) return false;
             } else if (parts[0]=="combo") {
                 std::vector<int> ids;
-                if ((parts.size()!=2 && parts.size()!=3) || !parseIdList(parts[1],ids) || !loaded.addCombination(ids,through)) return false;
+                if (parts.size()<2 || parts.size()>4 || !parseIdList(parts[1],ids)) return false;
+                bool dupFlag=false;
+                if (parts.size()==4) { int flag=0; if (!parseInteger(parts[3],flag) || (flag!=0 && flag!=1)) return false; dupFlag=flag==1; }
+                if (!loaded.addCombination(ids,through,dupFlag)) return false;
             }
         }
         if (!haveExcluded || in.bad() || !in.eof()) return false;
@@ -1266,6 +1271,8 @@ public:
             threshold(comboThrough);
             ImGui::PopID();
             ImGui::SameLine();
+            ImGui::Checkbox("Без дублей",&comboNoDup);
+            ImGui::SameLine();
             std::vector<int> pickedIds;
             for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) if (comboPicked[knownLegacy[j].id]) pickedIds.push_back(knownLegacy[j].id);
             std::sort(pickedIds.begin(),pickedIds.end());
@@ -1273,13 +1280,14 @@ public:
             pickedCombo.size=int(pickedIds.size());
             for (int i=0;i<pickedCombo.size;++i) pickedCombo.ids[i]=pickedIds[i];
             pickedCombo.through=comboThrough;
+            pickedCombo.noDup=comboNoDup;
             if (pickedIds.empty()) ImGui::TextDisabled("выберите Legacy");
             else ImGui::TextColored(green,"покрывает %d групп",sales::comboGroupCount(rules,pickedCombo));
             ImGui::SameLine();
             if (ImGui::Button("Добавить правило")) {
                 if (pickedIds.size()<2 || pickedIds.size()>4) comboHint="Выберите минимум два Legacy";
-                else if (!rules.addCombination(pickedIds,comboThrough)) comboHint="Такое сочетание уже добавлено";
-                else { for (auto& b:comboPicked) b=false; comboHint.clear(); saveJournal(); recomputeVerdicts(); }
+                else if (!rules.addCombination(pickedIds,comboThrough,comboNoDup)) comboHint="Такое сочетание уже добавлено";
+                else { for (auto& b:comboPicked) b=false; comboNoDup=false; comboHint.clear(); saveJournal(); recomputeVerdicts(); }
             }
             if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
             ImGui::PopID();
@@ -1306,6 +1314,7 @@ public:
                     ImGui::SameLine();
                     ImGui::TextUnformatted(describeCombo(rules.combinations[i]).c_str());
                     ImGui::SameLine();
+                    if (rules.combinations[i].noDup) ImGui::TextColored(red,"без дублей");
                     ImGui::TextColored(green,"покрывает %d",sales::comboGroupCount(rules,rules.combinations[i]));
                     ImGui::SameLine();
                     if (conflictPerRule[i]>0) {
