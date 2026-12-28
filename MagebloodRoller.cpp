@@ -110,6 +110,37 @@ std::string describeLegacy(const Legacy& values) { return describeValues(values.
 std::string describeSorted(const Legacy& values) { auto sorted=combination(values); return describeLegacy(sorted); }
 std::string describeCombo(const Combo& combo) { return describeValues(combo.ids.data(),combo.size); }
 
+int duplicateCount(const GroupRule& group) { return group.duplicates; }
+int duplicateCount(const Combo& combo) {
+    int count=0;
+    for (int i=1;i<combo.size;++i) if (combo.ids[i]==combo.ids[i-1]) ++count;
+    return count;
+}
+
+template<class Rule>
+std::vector<int> ruleOrder(const std::vector<Rule>& rules,int sort,int filter) {
+    std::vector<int> order;
+    order.reserve(rules.size());
+    for (int i=0;i<int(rules.size());++i) {
+        int n=duplicateCount(rules[i]);
+        if (filter==0 || (filter==1 && n>0) || n==filter-2) order.push_back(i);
+    }
+    if (sort) std::ranges::sort(order,[&](int a,int b) {
+        const auto& left=rules[a];
+        const auto& right=rules[b];
+        int x=duplicateCount(left),y=duplicateCount(right);
+        if (x!=y && sort!=3) return sort==1?x>y:x<y;
+        for (int i=0;i<4;++i) {
+            int l=left.ids[i],r=right.ids[i];
+            if (l==r) continue;
+            if (l<0 || r<0 || nameOf(l)==nameOf(r)) return l<r;
+            return nameOf(l)<nameOf(r);
+        }
+        return false;
+    });
+    return order;
+}
+
 std::vector<std::string> splitTabs(const std::string& line) {
     std::vector<std::string> parts;
     size_t start=0;
@@ -325,6 +356,7 @@ class Roller final : public PluginSDK::Plugin {
     double salePrice=0;
     int saleUnit=0;
     std::string saleNotice;
+    int groupSort=0,groupFilter=0;
     bool comboOpen=false;
     std::array<int,4> comboPick{};
     int comboThrough=50;
@@ -951,10 +983,16 @@ public:
                 }
             }
             ImGui::Spacing();
-            ImGui::Text("Исключённые группы (%d)",int(rules.groups.size()));
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::Combo("Сортировка исключений",&groupSort,"По порядку добавления\0Больше дублей сначала\0Без дублей сначала\0По комбинации (A–Z)\0");
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::Combo("Показать группы",&groupFilter,"Все группы\0Только с дублями\0Без дублей\0Ровно 1 дубль\0Ровно 2 дубля\0Ровно 3 дубля\0");
+            auto groups=ruleOrder(rules.groups,groupSort,groupFilter);
+            ImGui::Text("Исключённые группы (%d из %d)",int(groups.size()),int(rules.groups.size()));
+            if (groupFilter) ImGui::TextDisabled("Скрытые группы продолжают действовать");
             ImGui::PushID("groups");
             int removeGroup=-1;
-            for (int i=0;i<int(rules.groups.size());++i) {
+            for (int i:groups) {
                 auto& group=rules.groups[i];
                 ImGui::PushID(i);
                 if (ImGui::Button("Убрать")) removeGroup=i;
@@ -1012,7 +1050,7 @@ public:
             if (rules.combinations.empty()) ImGui::TextDisabled("Пока нет");
             int removeCombo=-1;
             ImGui::PushID("comboList");
-            for (int i=0;i<int(rules.combinations.size());++i) {
+            for (int i:ruleOrder(rules.combinations,groupSort,0)) {
                 ImGui::PushID(i);
                 if (ImGui::Button("Убрать")) removeCombo=i;
                 ImGui::SameLine();
@@ -1186,4 +1224,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.2","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.3","Nik","Automated rerolls with budget controls.")
