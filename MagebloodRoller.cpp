@@ -325,6 +325,84 @@ bool sendMouse(HWND window,POINT p,MouseAction action) {
     return sent==2;
 }
 
+enum class OmenState { Armed, NotArmed, Unknown };
+
+OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item) {
+    if (!item.ScreenValid || !window) return OmenState::Unknown;
+    int w=int(item.ScreenW), h=int(item.ScreenH);
+    if (w<8 || h<8 || w>512 || h>512) return OmenState::Unknown;
+    POINT origin{};
+    if (!ClientToScreen(window,&origin)) return OmenState::Unknown;
+    HDC screen=GetDC(nullptr);
+    if (!screen) return OmenState::Unknown;
+    HDC mem=CreateCompatibleDC(screen);
+    HBITMAP bmp=CreateCompatibleBitmap(screen,w,h);
+    HGDIOBJ old=SelectObject(mem,bmp);
+    int red=0,black=0,total=0;
+    if (BitBlt(mem,0,0,w,h,screen,origin.x+int(item.ScreenX),origin.y+int(item.ScreenY),SRCCOPY)) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=w;
+        info.bmiHeader.biHeight=-h;
+        info.bmiHeader.biPlanes=1;
+        info.bmiHeader.biBitCount=32;
+        std::vector<BYTE> bits(size_t(w)*h*4,0);
+        if (GetDIBits(mem,bmp,0,h,bits.data(),&info,DIB_RGB_COLORS)) {
+            for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
+                if (x>4 && x<w-5 && y>4 && y<h-5) continue;
+                auto px=&bits[(size_t(y)*w+x)*4];
+                int b=px[0],g=px[1],r=px[2];
+                ++total;
+                if (r==0 && g==0 && b==0) ++black;
+                else if (r>=150 && g<=80 && b<=80) ++red;
+            }
+        }
+    }
+    SelectObject(mem,old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr,screen);
+    if (total==0 || black>total/2) return OmenState::Unknown;
+    return red>=16?OmenState::Armed:OmenState::NotArmed;
+}
+
+bool dragMouse(HWND window,POINT from,POINT to) {
+    if (!window || GetForegroundWindow()!=window) return false;
+    auto abs=[&](POINT p){ return POINT{absoluteAxis(p.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+                                          absoluteAxis(p.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN))}; };
+    auto a=abs(from), b=abs(to);
+    auto move=[&](POINT p){ auto e=mouseEvent(p.x,p.y,0); return SendInput(1,&e,sizeof(INPUT))==1; };
+    if (!move(a)) return false;
+    auto down=mouseEvent(a.x,a.y,MOUSEEVENTF_LEFTDOWN);
+    if (SendInput(1,&down,sizeof(INPUT))!=1) return false;
+    for (int i=1;i<=6;++i) {
+        POINT mid{a.x+(b.x-a.x)*i/6,a.y+(b.y-a.y)*i/6};
+        auto e=mouseEvent(mid.x,mid.y,0);
+        if (SendInput(1,&e,sizeof(INPUT))!=1) return false;
+        Sleep(16);
+    }
+    auto up=mouseEvent(b.x,b.y,MOUSEEVENTF_LEFTUP);
+    return SendInput(1,&up,sizeof(INPUT))==1;
+}
+
+bool emptyStashCell(const PluginSDK::InventorySnapshot& snap,POINT& out) {
+    if (!snap.Ready || !snap.Value.Grid.Valid || snap.Value.Grid.CellSize<1) return false;
+    const auto& grid=snap.Value.Grid;
+    for (int sy=0;sy<snap.Value.TotalBoxesY;++sy) {
+        for (int sx=0;sx<snap.Value.TotalBoxesX;++sx) {
+            bool occupied=false;
+            for (const auto& it:snap.Value.Items)
+                if (sx>=it.SlotX && sx<it.SlotX+it.Width && sy>=it.SlotY && sy<it.SlotY+it.Height) { occupied=true; break; }
+            if (!occupied) {
+                out=POINT{int(grid.GridScreenX+(sx+0.5f)*grid.CellSize),
+                          int(grid.GridScreenY+(sy+0.5f)*grid.CellSize)};
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 class Roller final : public PluginSDK::Plugin {
     enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, HoldShift, AimBelt, Apply, Wait } phase=Idle;
     Rules rules;
