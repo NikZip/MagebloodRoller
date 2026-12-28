@@ -1427,7 +1427,12 @@ public:
                 ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted("Порог");
                 ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted("");
                 constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
-                for (int i:order) {
+                // строк может быть ~800: сабмитим только видимые (высота строк одинаковая, см. imgui_tables.cpp:159)
+                ImGuiListClipper clipper;
+                clipper.Begin(int(order.size()));
+                while (clipper.Step())
+                for (int n=clipper.DisplayStart;n<clipper.DisplayEnd;++n) {
+                    int i=order[n];
                     auto& group=rules.groups[i];
                     ImGui::PushID(i);
                     ImGui::TableNextRow();
