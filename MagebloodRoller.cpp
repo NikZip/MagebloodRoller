@@ -405,6 +405,7 @@ class Roller final : public PluginSDK::Plugin {
     char sessionInput[4200]{};
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
+    std::map<std::string,double> historyPrices;
     std::future<history::Result> historyTask;
     uint64_t historyNext=0;
     std::string historyStatus;
@@ -428,6 +429,7 @@ class Roller final : public PluginSDK::Plugin {
                     try { salesync::saveAccount(dataFolder,account); }
                     catch (...) { syncStatus="Не удалось сохранить firebase.dp"; }
                 }
+                for (auto& row:result.prices) historyPrices[row.first]=row.second;
                 auto before=historySales.size();
                 history::merge(historySales,historyKeys,result.remote);
                 if (historySales.size()!=before) {
@@ -441,11 +443,18 @@ class Roller final : public PluginSDK::Plugin {
             }
         }
         if (syncTask.valid() || now<syncNext || account.uid.empty()) return;
-        try { syncTask=std::async(std::launch::async,salesync::sync,account,std::string(),std::string(),historySales); }
+        try { syncTask=std::async(std::launch::async,salesync::sync,account,std::string(),std::string(),historySales,market.base?*market.base:0); }
         catch (...) { syncStatus="Не удалось запустить синхронизацию"; syncNext=now+60000; }
     }
     void dbgLog(const std::string& text) {
         if (dbg.is_open()) { dbg<<"history "<<text<<'\n'; dbg.flush(); }
+    }
+    double resolveBase(const history::Sale& sale) const {
+        if (sale.base>0) return sale.base;
+        if (historyPrices.empty() || sale.time.empty()) return 0;
+        auto it=historyPrices.upper_bound(sale.time);
+        if (it==historyPrices.begin()) return 0;
+        return (--it)->second;
     }
     std::string historyLeague() const {
         if (!market.league.empty()) return market.league;
@@ -1430,11 +1439,13 @@ public:
                 for (size_t i=0;i<(std::min)(sorted.size(),size_t(20));++i) {
                     const auto& sale=sorted[i];
                     auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
+                    auto base=resolveBase(sale);
+                    auto baseText=base>0?" · база "+formatAmount(base)+" div":"";
                     if (sale.hasLegacy)
-                        ImGui::TextDisabled("%s  %s %s — %s, %d%%",when.c_str(),formatAmount(sale.amount).c_str(),
-                            sale.currency.c_str(),describeSorted(sale.legacy).c_str(),sale.effect);
+                        ImGui::TextDisabled("%s  %s %s — %s, %d%%%s",when.c_str(),formatAmount(sale.amount).c_str(),
+                            sale.currency.c_str(),describeSorted(sale.legacy).c_str(),sale.effect,baseText.c_str());
                     else
-                        ImGui::TextDisabled("%s  %s %s — нет модов",when.c_str(),formatAmount(sale.amount).c_str(),sale.currency.c_str());
+                        ImGui::TextDisabled("%s  %s %s — нет модов%s",when.c_str(),formatAmount(sale.amount).c_str(),sale.currency.c_str(),baseText.c_str());
                 }
             }
             ImGui::Separator();
@@ -1456,7 +1467,7 @@ public:
                     } else {
                         salesync::Account pending;
                         pending.key=fbKey;
-                        syncTask=std::async(std::launch::async,salesync::sync,pending,std::string(fbEmail),std::string(fbPassword),historySales);
+                        syncTask=std::async(std::launch::async,salesync::sync,pending,std::string(fbEmail),std::string(fbPassword),historySales,market.base?*market.base:0);
                         syncStatus="Подключение к Firebase...";
                     }
                     SecureZeroMemory(fbPassword,sizeof(fbPassword));

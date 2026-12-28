@@ -5,6 +5,8 @@
 #include "Trade.h"
 #include "TradeHistory.h"
 #include "Session.h"
+#include <cstdio>
+#include <map>
 #include <optional>
 #include <set>
 
@@ -14,6 +16,7 @@ using Array=pricing::Array;
 using Value=winrt::Windows::Data::Json::JsonValue;
 inline constexpr const wchar_t* host=L"magebloodselled-default-rtdb.europe-west1.firebasedatabase.app";
 inline const std::wstring groupPath=L"/groups/friends/sales";
+inline const std::wstring pricesPath=L"/groups/friends/prices";
 
 inline std::string saleId(const std::string& key) {
     std::string out;
@@ -155,6 +158,18 @@ inline Json parse(const std::string& body) {
     return Json::Parse(winrt::to_hstring(body));
 }
 
+// Firebase отдаёт expiresIn/expires_in то строкой ("3600"), то числом — читаем терпимо
+inline double expiresInOf(const Json& json,const wchar_t* key,double fallback=3600) {
+    try {
+        auto text=winrt::to_string(json.GetNamedString(key,L""));
+        if (!text.empty()) {
+            try { return std::stod(text); } catch (...) {}
+        }
+    } catch (const winrt::hresult_error&) {}
+    try { return json.GetNamedNumber(key,fallback); } catch (const winrt::hresult_error&) {}
+    return fallback;
+}
+
 inline Account authenticate(const Account& account,const std::string& email,const std::string& password) {
     auto result=account;
     if (email.empty()) {
@@ -167,7 +182,7 @@ inline Account authenticate(const Account& account,const std::string& email,cons
             throw std::runtime_error("Firebase: ответ не совпал с учётной записью");
         result.token=winrt::to_string(json.GetNamedString(L"id_token",L""));
         result.refresh=winrt::to_string(json.GetNamedString(L"refresh_token",winrt::to_hstring(result.refresh)));
-        result.expires=GetTickCount64()+(std::max)(int(json.GetNamedNumber(L"expires_in",3600))-300,60)*1000;
+        result.expires=GetTickCount64()+(std::max)(int(expiresInOf(json,L"expires_in"))-300,60)*1000;
     } else {
         if (result.key.empty() || email.empty() || password.empty())
             throw std::runtime_error("Укажите Web API key, email и пароль");
@@ -181,23 +196,32 @@ inline Account authenticate(const Account& account,const std::string& email,cons
         result.uid=winrt::to_string(json.GetNamedString(L"localId",L""));
         result.token=winrt::to_string(json.GetNamedString(L"idToken",L""));
         result.refresh=winrt::to_string(json.GetNamedString(L"refreshToken",L""));
-        result.expires=GetTickCount64()+(std::max)(int(json.GetNamedNumber(L"expiresIn",3600))-300,60)*1000;
+        result.expires=GetTickCount64()+(std::max)(int(expiresInOf(json,L"expiresIn"))-300,60)*1000;
     }
     if (result.uid.empty() || result.token.empty() || result.refresh.empty())
         throw std::runtime_error("Firebase: неполный ответ входа");
     return result;
 }
 
+inline std::string isoNow() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[32];
+    swprintf(buf,32,L"%04d-%02d-%02dT%02d:%02d:%02dZ",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
+    return winrt::to_string(buf);
+}
+
 struct Result {
     Account account;
     std::vector<history::Sale> remote;
+    std::map<std::string,double> prices;
     int patched=0;
     std::string error;
     bool unauthorized=false;
 };
 
 inline Result sync(Account account,const std::string& email,const std::string& password,
-                   const std::vector<history::Sale>& local) {
+                   const std::vector<history::Sale>& local,double base=0) {
     Result result;
     struct Apartment {
         Apartment(){winrt::init_apartment();}
@@ -208,11 +232,13 @@ inline Result sync(Account account,const std::string& email,const std::string& p
         result.account=account;
     } catch (const HttpError& e) { result.error=e.what(); result.unauthorized=e.unauthorized; return result; }
       catch (const std::runtime_error& e) { result.error=e.what(); return result; }
+      catch (const winrt::hresult_error& e) { result.error="Firebase: вход — "+winrt::to_string(e.message()); return result; }
       catch (...) { result.error="Не удалось обработать вход Firebase"; return result; }
     try {
         auto auth=L".json?auth="+pricing::encode(account.token);
-        auto remote=parse(request(host,L"GET",groupPath+auth,{},L"Accept: application/json\r\n").body);
+        auto body=request(host,L"GET",groupPath+auth,{},L"Accept: application/json\r\n").body;
         std::set<std::string> seen;
+        auto remote=parse(body.empty()||body=="null"?std::string("{}"):body);
         for (const auto& user:remote) {
             if (user.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
             for (const auto& row:user.Value().GetObject()) {
@@ -229,9 +255,24 @@ inline Result sync(Account account,const std::string& email,const std::string& p
             request(host,L"PATCH",groupPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
                 winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
         }
+        auto priceBody=request(host,L"GET",pricesPath+auth,{},L"Accept: application/json\r\n").body;
+        auto priceJson=parse(priceBody.empty()||priceBody=="null"?std::string("{}"):priceBody);
+        for (const auto& row:priceJson) {
+            if (row.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Number) continue;
+            result.prices[winrt::to_string(row.Key())]=row.Value().GetNumber();
+        }
     } catch (const HttpError& e) { result.error=e.what(); result.unauthorized=e.unauthorized; }
       catch (const std::runtime_error& e) { result.error=e.what(); }
+      catch (const winrt::hresult_error& e) { result.error="Firebase: данные — "+winrt::to_string(e.message()); }
       catch (...) { result.error="Не удалось обработать данные Firebase"; }
+    try {
+        if (base>0 && (result.prices.empty() || result.prices.rbegin()->second!=base)) {
+            Json patch;
+            patch.SetNamedValue(winrt::to_hstring(saleId(isoNow())),Value::CreateNumberValue(base));
+            request(host,L"PATCH",pricesPath+L"/"+pricing::encode(account.uid)+L".json?auth="+pricing::encode(account.token)+L"&print=silent",
+                winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
+        }
+    } catch (...) {}
     return result;
 }
 }
