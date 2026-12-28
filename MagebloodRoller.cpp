@@ -22,13 +22,6 @@ namespace {
 using namespace roller;
 using Item = PluginSDK::InventoryItem;
 using Snapshot = PluginSDK::InventorySnapshot;
-struct Sale {
-    std::string date;
-    Legacy combo{};
-    double amount=0;
-    double base=0;
-    std::string unit;
-};
 struct Target {
     uintptr_t address;
     int x,y;
@@ -192,11 +185,6 @@ bool parseAmount(const std::string& text,double& out) {
     out=parsed;
     return true;
 }
-bool validText(const std::string& text,size_t limit) {
-    if (text.empty() || text.size()>limit) return false;
-    for (unsigned char c:text) if (c<32 || c==127) return false;
-    return true;
-}
 std::string formatAmount(double value) {
     char buffer[64];
     std::snprintf(buffer,sizeof(buffer),"%.6f",value);
@@ -205,19 +193,7 @@ std::string formatAmount(double value) {
     if (!text.empty() && text.back()=='.') text.pop_back();
     return text.empty()?"0":text;
 }
-std::string priceText(const Sale& sale) { return formatAmount(sale.amount)+" "+sale.unit; }
-std::string profitText(const Sale& sale) {
-    std::string out=priceText(sale);
-    if (sale.base>0 && sale.unit=="Divine Orb") out+=(sale.amount>=sale.base?" (+":" (")+formatAmount(sale.amount-sale.base)+" див)";
-    return out;
-}
-std::string todayText() {
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    char buffer[32];
-    std::snprintf(buffer,sizeof(buffer),"%02u.%02u.%04u",now.wDay,now.wMonth,now.wYear);
-    return buffer;
-}
+
 std::string currencyName(int index) {
     switch (index) {
         case 0: return "Divine Orb";
@@ -477,8 +453,7 @@ class Roller final : public PluginSDK::Plugin {
     bool ownsShift=false;
     int stashId=-1;
     std::string stashHint;
-    std::vector<Legacy> marked;
-    std::vector<Sale> sales;
+
     std::string sessionCookie, sessionStatus;
     std::string omenWarn;
     char sessionInput[4200]{};
@@ -578,11 +553,7 @@ class Roller final : public PluginSDK::Plugin {
         try { historyTask=std::async(std::launch::async,history::fetch,sessionCookie,league); }
         catch (...) { historyStatus="Не удалось запустить загрузку истории"; historyNext=now+60000; }
     }
-    bool saleOpen=false, saleError=false;
-    Legacy saleCombo{};
-    double salePrice=0;
-    int saleUnit=0;
-    std::string saleNotice;
+
     int groupSort=0,groupFilter=0;
     bool comboOpen=false;
     std::array<int,4> comboPick{};
@@ -656,14 +627,6 @@ class Roller final : public PluginSDK::Plugin {
             if (combo.through!=50) out<<'\t'<<combo.through;
             out<<'\n';
         }
-        for (auto& key:marked) {
-            out<<"mark"; writeIds(key.data(),4); out<<'\n';
-        }
-        out<<std::setprecision(17);
-        for (auto& sale:sales) {
-            out<<"sale\t"<<sale.date; writeIds(sale.combo.data(),4);
-            out<<'\t'<<sale.amount<<'\t'<<sale.unit<<'\t'<<sale.base<<'\n';
-        }
         out.close();
         if (!out || !MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
             std::filesystem::remove(temp,ec);
@@ -678,8 +641,6 @@ class Roller final : public PluginSDK::Plugin {
         if (!std::filesystem::exists(file,ec)) {
             if (ec) return false;
             rules=Rules{};
-            marked.clear();
-            sales.clear();
             return true;
         }
         std::ifstream in(file,std::ios::binary);
@@ -689,8 +650,6 @@ class Roller final : public PluginSDK::Plugin {
         if (line!="MagebloodRoller journal 1") return false;
         bool haveExcluded=false;
         Rules loaded;
-        std::vector<Legacy> loadedMarks;
-        std::vector<Sale> loadedSales;
         while (std::getline(in,line)) {
             if (!line.empty() && line.back()=='\r') line.pop_back();
             auto parts=splitTabs(line);
@@ -717,45 +676,11 @@ class Roller final : public PluginSDK::Plugin {
             } else if (parts[0]=="combo") {
                 std::vector<int> ids;
                 if ((parts.size()!=2 && parts.size()!=3) || !parseIdList(parts[1],ids) || !loaded.addCombination(ids,through)) return false;
-            } else if (parts[0]=="mark" && parts.size()==2) {
-                Legacy key{};
-                if (!parseLegacyKey(parts[1],key)) continue;
-                if (std::find(loadedMarks.begin(),loadedMarks.end(),key)==loadedMarks.end()) loadedMarks.push_back(key);
-            } else if (parts[0]=="sale" && (parts.size()==5 || parts.size()==6)) {
-                Legacy key{};
-                double amount=0,base=0;
-                if (!validText(parts[1],32) || !parseLegacyKey(parts[2],key) || !parseAmount(parts[3],amount) ||
-                    !validText(parts[4],64)) continue;
-                if (parts.size()==6 && !parseAmount(parts[5],base)) continue;
-                loadedSales.push_back({parts[1],key,amount,base,parts[4]});
             }
         }
         if (!haveExcluded || in.bad() || !in.eof()) return false;
         rules=std::move(loaded);
-        marked=std::move(loadedMarks);
-        sales=std::move(loadedSales);
         return true;
-    }
-    bool isMarked(const Legacy& key) const {
-        return std::find(marked.begin(),marked.end(),key)!=marked.end();
-    }
-    void setMarked(const Legacy& key,bool on) {
-        auto it=std::find(marked.begin(),marked.end(),key);
-        if (on && it==marked.end()) marked.push_back(key);
-        else if (!on && it!=marked.end()) marked.erase(it);
-        saveJournal();
-    }
-    std::string salesLabel(const Legacy& values) const {
-        auto key=combination(values);
-        int count=0;
-        const Sale* latest=nullptr;
-        for (auto& sale:sales) {
-            if (sale.combo!=key) continue;
-            if (!latest) latest=&sale;
-            ++count;
-        }
-        if (latest) return std::to_string(count)+" × · "+profitText(*latest);
-        return isMarked(key)?"Продаётся":"+ Отметить";
     }
     static bool shiftEvent(bool down) {
         INPUT event{};
@@ -1362,11 +1287,10 @@ public:
             if (!omenWarn.empty()) ImGui::TextColored(red,"%s",omenWarn.c_str());
             ImGui::BeginDisabled(!idle);
             if (belts.empty()) ImGui::TextDisabled("Mageblood не найден в рюкзаке");
-            else if (ImGui::BeginTable(showPrices?"pricedBelts":"beltsTable",showPrices?6:5,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
+            else if (ImGui::BeginTable(showPrices?"pricedBelts":"beltsTable",showPrices?5:4,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("Слот",ImGuiTableColumnFlags_WidthFixed,42.0f);
                 ImGui::TableSetupColumn("Legacy",ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("Решение",ImGuiTableColumnFlags_WidthFixed,82.0f);
-                ImGui::TableSetupColumn("Продажи",ImGuiTableColumnFlags_WidthFixed,180.0f);
                 ImGui::TableSetupColumn("",ImGuiTableColumnFlags_WidthFixed,105.0f);
                 if (showPrices) ImGui::TableSetupColumn("Div",ImGuiTableColumnFlags_WidthFixed,78.0f);
                 ImGui::TableHeadersRow();
@@ -1392,14 +1316,6 @@ public:
                     } else ImGui::TextDisabled("—");
                     ImGui::TableSetColumnIndex(3);
                     if (belt.eligible && result!=roller::Unknown) {
-                        auto label=salesLabel(belt.values);
-                        if (ImGui::Button(label.c_str())) {
-                            saleCombo=combination(belt.values);
-                            salePrice=0; saleNotice.clear(); saleError=false; saleOpen=true;
-                        }
-                    } else ImGui::TextDisabled("—");
-                    ImGui::TableSetColumnIndex(4);
-                    if (belt.eligible && result!=roller::Unknown) {
                         auto group=groupOf(belt.values);
                         auto it=std::ranges::find_if(rules.groups,[&](auto& rule){return group && rule==*group;});
                         if (it!=rules.groups.end()) {
@@ -1410,7 +1326,7 @@ public:
                         } else ImGui::TextDisabled("Нет %%");
                     }
                     if (showPrices) {
-                        ImGui::TableSetColumnIndex(5);
+                        ImGui::TableSetColumnIndex(4);
                         if (result!=Keep) ImGui::TextDisabled("—");
                         else for (bool exact:{false,true}) {
                             auto filter=pricing::filterFor(belt.values,belt.effect,exact);
@@ -1431,81 +1347,7 @@ public:
             ImGui::EndDisabled();
         }
 
-        if (saleOpen) {
-            ImGui::Separator();
-            ImGui::TextUnformatted("Продажи для комбинации:");
-            ImGui::SameLine();
-            ImGui::TextColored(green,"%s",describeSorted(saleCombo).c_str());
-            ImGui::BeginDisabled(!idle);
-            bool nowMarked=isMarked(saleCombo);
-            if (ImGui::Checkbox("Продаётся",&nowMarked)) setMarked(saleCombo,nowMarked);
-            ImGui::SameLine();
-            ImGui::TextDisabled("Личная отметка, не считается сделкой");
-            ImGui::SetNextItemWidth(130.0f);
-            ImGui::InputDouble("Цена",&salePrice,0.0,0.0,"%.6f");
-            ImGui::SameLine();
-            constexpr const char* units="Divine Orb\0Exalted Orb\0Chaos Orb\0Mirror of Kalandra\0";
-            ImGui::SetNextItemWidth(170.0f);
-            ImGui::Combo("Валюта",&saleUnit,units);
-            if (ImGui::Button("Записать продажу")) {
-                if (!(std::isfinite(salePrice) && salePrice>0 && salePrice<=1e15)) {
-                    saleNotice="Укажите цену больше нуля"; saleError=true;
-                } else {
-                    Sale sale{todayText(),saleCombo,salePrice,market.base?*market.base:0,currencyName(saleUnit)};
-                    sales.insert(sales.begin(),sale);
-                    // TODO: заглушка будущей функции продаж — пока подтверждаем добавление в память, а не запись на диск.
-                    salePrice=0; saleNotice="Продажа записана: "+priceText(sale); saleError=false;
-                    saveJournal();
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Закрыть")) saleOpen=false;
-            if (!saleNotice.empty()) ImGui::TextColored(saleError?red:green,"%s",saleNotice.c_str());
-            ImGui::EndDisabled();
-        }
-
-        if (ImGui::CollapsingHeader("Журнал продаж")) {
-            ImGui::TextDisabled("Только для справки. Отметки и цены не меняют очередь ролла.");
-            ImGui::Text("Сделок: %d · отметок: %d",int(sales.size()),int(marked.size()));
-            if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
-            ImGui::BeginDisabled(!idle);
-            int removeSale=-1;
-            ImGui::PushID("salesList");
-            for (int i=0;i<int(sales.size());++i) {
-                ImGui::PushID(i);
-                auto& sale=sales[i];
-                ImGui::BulletText("%s  %s — %s",sale.date.c_str(),describeSorted(sale.combo).c_str(),profitText(sale).c_str());
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Удалить")) removeSale=i;
-                ImGui::PopID();
-            }
-            ImGui::PopID();
-            if (removeSale>=0) {
-                sales.erase(sales.begin()+removeSale);
-                saveJournal();
-            }
-            int removeMark=-1, openSaleMark=-1;
-            ImGui::PushID("marksList");
-            for (int i=0;i<int(marked.size());++i) {
-                ImGui::PushID(i);
-                ImGui::BulletText("%s — Продаётся",describeSorted(marked[i]).c_str());
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Продан за…")) openSaleMark=i;
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Снять отметку")) removeMark=i;
-                ImGui::PopID();
-            }
-            ImGui::PopID();
-            if (openSaleMark>=0) {
-                saleCombo=marked[openSaleMark]; saleOpen=true;
-                salePrice=0; saleNotice.clear(); saleError=false;
-            }
-            if (removeMark>=0) {
-                marked.erase(marked.begin()+removeMark);
-                saveJournal();
-            }
-            ImGui::EndDisabled();
-        } else if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
+        if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
 
         if (ImGui::CollapsingHeader("История продаж")) {
             ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Кука нужна при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → скопируйте значения POESESSID и cf_clearance (можно скопировать всю строку Cookie как есть) и нажмите «Из буфера», либо вставьте вручную. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
