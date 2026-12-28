@@ -270,9 +270,10 @@ class Roller final : public PluginSDK::Plugin {
     std::string priceLabel(const Belt& belt,uint64_t now,bool exact) const {
         if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) return "—";
         auto filter=pricing::filterFor(belt.values,belt.effect,exact);
-        if (!filter) return "xxx";
-        auto quote=market.find(market.resolve(*filter,now),now);
-        if (!quote) return market.error.empty()?"...":"xxx";
+        if (!filter) return "ERR";
+        auto target=market.resolve(*filter,now);
+        auto quote=market.find(target,now);
+        if (!quote) return market.waiting(target,now);
         return quote->amount?formatAmount(*quote->amount):"xxx";
     }
     void drawPrices(uint64_t now) const {
@@ -343,32 +344,34 @@ class Roller final : public PluginSDK::Plugin {
     }
     std::string comboHint;
     std::string storageError;
+    std::string loadError="Правила ещё не загружены";
+    std::filesystem::path dataFolder;
     bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
     static std::filesystem::path dataDir() {
         wchar_t buf[MAX_PATH]{};
-        if (!GetEnvironmentVariableW(L"APPDATA",buf,MAX_PATH)) return {};
+        auto length=GetEnvironmentVariableW(L"APPDATA",buf,MAX_PATH);
+        if (!length || length>=MAX_PATH || !std::filesystem::path(buf).is_absolute()) return {};
         auto dir=std::filesystem::path(buf)/L"MagebloodReroller";
         std::error_code ec;
         std::filesystem::create_directories(dir,ec);
         return ec?std::filesystem::path{}:dir;
     }
-    static void migrateLegacy(const std::filesystem::path& oldDir,const std::filesystem::path& newDir) {
-        if (oldDir.empty() || newDir.empty()) return;
+    static bool migrateLegacy(const std::filesystem::path& oldDir,const std::filesystem::path& newDir) {
         for (const wchar_t* name:{L"journal.tsv",L"roller.ini",L"trade-budget.dat"}) {
             std::error_code ec;
             auto oldf=oldDir/name;
             auto newf=newDir/name;
-            if (std::filesystem::exists(oldf,ec) && !std::filesystem::exists(newf,ec))
-                std::filesystem::copy_file(oldf,newf,std::filesystem::copy_options::none,ec);
+            if (std::filesystem::exists(newf,ec)) continue;
+            if (ec) return false;
+            if (std::filesystem::exists(oldf,ec)) {
+                if (!std::filesystem::copy_file(oldf,newf,std::filesystem::copy_options::none,ec)) return false;
+            } else if (ec) return false;
         }
-    }
-    std::filesystem::path journalFile() const {
-        auto dir=dataDir();
-        return dir.empty()?dir:dir/L"journal.tsv";
+        return true;
     }
     void saveJournal() {
-        auto file=journalFile();
-        if (file.empty()) return;
+        if (!loadError.empty()) return;
+        auto file=dataFolder/L"journal.tsv";
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(),ec);
         if (ec) { storageError="Не удалось сохранить правила и журнал"; return; }
@@ -410,15 +413,22 @@ class Roller final : public PluginSDK::Plugin {
         }
         storageError.clear();
     }
-    void loadJournal() {
-        auto file=journalFile();
-        if (file.empty()) return;
+    bool loadJournal() {
+        auto file=dataFolder/L"journal.tsv";
+        std::error_code ec;
+        if (!std::filesystem::exists(file,ec)) {
+            if (ec) return false;
+            rules=Rules{};
+            marked.clear();
+            sales.clear();
+            return true;
+        }
         std::ifstream in(file,std::ios::binary);
-        if (!in) return;
         std::string line;
-        if (!std::getline(in,line)) return;
+        if (!std::getline(in,line)) return false;
         if (!line.empty() && line.back()=='\r') line.pop_back();
-        if (line!="MagebloodRoller journal 1") return;
+        if (line!="MagebloodRoller journal 1") return false;
+        bool haveExcluded=false;
         Rules loaded;
         std::vector<Legacy> loadedMarks;
         std::vector<Sale> loadedSales;
@@ -428,25 +438,26 @@ class Roller final : public PluginSDK::Plugin {
             if (parts.empty()) continue;
             int through=50;
             if ((parts[0]=="group" || parts[0]=="combo") && parts.size()==3 &&
-                (!parseInteger(parts[2],through) || through<25 || through>50)) continue;
-            if (parts[0]=="excluded" && parts.size()==2) {
+                (!parseInteger(parts[2],through) || through<25 || through>50)) return false;
+            if (parts[0]=="excluded") {
                 std::vector<int> ids;
-                if (!parseIdList(parts[1],ids)) continue;
+                if (haveExcluded || parts.size()!=2 || !parseIdList(parts[1],ids)) return false;
+                haveExcluded=true;
                 std::sort(ids.begin(),ids.end());
                 ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
                 loaded.excluded=std::move(ids);
-            } else if (parts[0]=="group" && (parts.size()==2 || parts.size()==3)) {
+            } else if (parts[0]=="group") {
                 std::vector<int> ids;
-                if (!parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) continue;
+                if ((parts.size()!=2 && parts.size()!=3) || !parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) return false;
                 std::sort(ids.begin(),ids.end());
-                if (std::adjacent_find(ids.begin(),ids.end())!=ids.end()) continue;
+                if (std::adjacent_find(ids.begin(),ids.end())!=ids.end()) return false;
                 Legacy values{};
                 values.fill(ids.front());
                 std::copy(ids.begin(),ids.end(),values.begin());
-                loaded.excludeGroup(values,through);
-            } else if (parts[0]=="combo" && (parts.size()==2 || parts.size()==3)) {
+                if (!loaded.excludeGroup(values,through)) return false;
+            } else if (parts[0]=="combo") {
                 std::vector<int> ids;
-                if (parseIdList(parts[1],ids) && ids.size()>=2 && ids.size()<=4) loaded.addCombination(ids,through);
+                if ((parts.size()!=2 && parts.size()!=3) || !parseIdList(parts[1],ids) || !loaded.addCombination(ids,through)) return false;
             } else if (parts[0]=="mark" && parts.size()==2) {
                 Legacy key{};
                 if (!parseLegacyKey(parts[1],key)) continue;
@@ -460,9 +471,11 @@ class Roller final : public PluginSDK::Plugin {
                 loadedSales.push_back({parts[1],key,amount,base,parts[4]});
             }
         }
+        if (!haveExcluded || in.bad() || !in.eof()) return false;
         rules=std::move(loaded);
         marked=std::move(loadedMarks);
         sales=std::move(loadedSales);
+        return true;
     }
     bool isMarked(const Legacy& key) const {
         return std::find(marked.begin(),marked.end(),key)!=marked.end();
@@ -548,6 +561,7 @@ class Roller final : public PluginSDK::Plugin {
         noticeUntil=GetTickCount64()+6000; phase=Idle; status=why; queue.clear();
     }
     void requestStart(bool fromButton) {
+        if (!loadError.empty()) return stop(loadError);
         if (!ctx()->Game.IsInGame()) return stop("Войдите в игру");
         if (limit<0) return stop("Лимит не может быть отрицательным");
         phase=Countdown;
@@ -729,9 +743,17 @@ public:
     const char* GetName() const override { return "Mageblood Reroller"; }
     void OnEnable(bool) override {
         startHeld=true;
-        auto dir=dataDir();
+        dataFolder=dataDir();
+        const auto& dir=dataFolder;
+        loadError="Недоступен каталог плагина или %APPDATA%\\MagebloodReroller";
         if (DirectoryPath().empty() || dir.empty()) return;
-        migrateLegacy(DirectoryPath()/L"config",dir);
+        loadError="Не удалось перенести данные из config в %APPDATA%\\MagebloodReroller";
+        if (!migrateLegacy(DirectoryPath()/L"config",dir)) return;
+        loadError="Не удалось прочитать правила из journal.tsv";
+        if (!loadJournal()) return;
+        loadError.clear();
+        storageError.clear();
+        status.clear();
         auto file=dir/L"roller.ini";
         int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());
         if (key>=VK_MBUTTON && key<=0xfe && key!=VK_F9 && !(key>=VK_LSHIFT && key<=VK_RMENU)) startKey=key;
@@ -747,13 +769,12 @@ public:
         strcpy_s(proxyText,text.size()<sizeof(proxyText)?text.c_str():"");
         market.configure(proxyMode,proxyText);
         if (proxyMode<0 || proxyMode>3) proxyMode=0;
-        loadJournal();
         dbg.close();
         dbg.open(dir/L"debug.log",std::ios::trunc);
     }
     void SaveSettings() override {
-        if (DirectoryPath().empty()) return;
-        auto folder=dataDir();
+        if (!loadError.empty()) return;
+        const auto& folder=dataFolder;
         std::error_code ec;
         std::filesystem::create_directories(folder,ec);
         auto file=folder/L"roller.ini";
@@ -766,6 +787,7 @@ public:
     }
     void OnDisable() override { stop("Отключено"); market.stop(); market.finish(GetTickCount64()); dbg.close(); }
     void DrawUI() override {
+        if (!loadError.empty()) return;
         auto now=GetTickCount64();
         if (phase==Idle) market.finish(now);
         if (phase==Idle && ownsShift && !releaseShift()) return;
@@ -822,6 +844,10 @@ public:
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        if (!loadError.empty()) {
+            ImGui::TextWrapped("%s. Ролл и сохранение заблокированы. Исправьте ошибку и включите плагин заново.",loadError.c_str());
+            return;
+        }
         const bool idle=phase==Idle;
         const ImVec4 red(1.0f,0.62f,0.56f,1.0f), green(0.56f,0.85f,0.70f,1.0f);
         ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
@@ -896,7 +922,7 @@ public:
             if (market.store.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
             if (market.pool.empty()) ImGui::TextWrapped("Поиск выключен: проверьте настройки подключения");
             else if (!market.error.empty()) ImGui::TextWrapped("%s. Повтор автоматически.",market.error.c_str());
-            else ImGui::TextDisabled("... — поиск, xxx — нет цены в Divine");
+            ImGui::TextWrapped("... — очередь, Loading — запрос, 429 — пауза (мин:сек), ERR — ошибка, xxx — нет цены в Divine.");
         }
         int toRoll=0, toKeep=0;
         for (auto& b:belts) {
@@ -1099,6 +1125,7 @@ public:
                 } else {
                     Sale sale{todayText(),saleCombo,salePrice,market.base?*market.base:0,currencyName(saleUnit)};
                     sales.insert(sales.begin(),sale);
+                    // TODO: заглушка будущей функции продаж — пока подтверждаем добавление в память, а не запись на диск.
                     salePrice=0; saleNotice="Продажа записана: "+priceText(sale); saleError=false;
                     saveJournal();
                 }
@@ -1159,4 +1186,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.1","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.2","Nik","Automated rerolls with budget controls.")
