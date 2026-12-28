@@ -60,4 +60,4 @@ MSVC (`tools/VC`), C++20, `/utf-8`, ImGui 1.93 из `sdk/POEFixer/imgui`. Арт
 ## Прочее
 
 - `sdk/`, `tools/`, `tmp/`, `docs/superpowers/` — не версионируются (см. `.gitignore`).
-- Журнал правил — `%APPDATA%\MagebloodReroller\journal.tsv`, формат v1; сериализацию не ломать.
+- Журнал правил — `%APPDATA%\MagebloodReroller\journal.tsv`, формат v1; сериализацию не ломать. Строки: `excluded`, `group`, `combo`. У `combo` после списка id — необязательный порог (25..50), а у правила «без дублей» порог пишется всегда и добавляется четвёртое поле-флаг `1` (третье поле всегда порог, поэтому флаг отдельно не пишется).
