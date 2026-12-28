@@ -2,6 +2,7 @@
 #include "imgui/imgui.h"
 #include "Roll.h"
 #include "Trade.h"
+#include "Session.h"
 #include "plugin_sdk/PluginUi.h"
 #include <cerrno>
 #include <charconv>
@@ -351,6 +352,8 @@ class Roller final : public PluginSDK::Plugin {
     std::string stashHint;
     std::vector<Legacy> marked;
     std::vector<Sale> sales;
+    std::string sessionCookie, sessionStatus;
+    char sessionInput[288]{};
     bool saleOpen=false, saleError=false;
     Legacy saleCombo{};
     double salePrice=0;
@@ -803,6 +806,8 @@ public:
         if (proxyMode<0 || proxyMode>3) proxyMode=0;
         dbg.close();
         dbg.open(dir/L"debug.log",std::ios::trunc);
+        try { sessionCookie=session::load(dir); } catch (...) { sessionCookie.clear(); }
+        sessionStatus=sessionCookie.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
     }
     void SaveSettings() override {
         if (!loadError.empty()) return;
@@ -1216,6 +1221,35 @@ public:
             }
             ImGui::EndDisabled();
         } else if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
+
+        if (ImGui::CollapsingHeader("История продаж")) {
+            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile.com. Нужен POESESSID один раз: F12 в браузере → Application → Cookies → pathofexile.com → POESESSID. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
+            if (sessionCookie.empty()) {
+                ImGui::SetNextItemWidth(320.0f);
+                ImGui::InputText("POESESSID##session",sessionInput,sizeof(sessionInput),ImGuiInputTextFlags_Password);
+                if (ImGui::Button("Сохранить сессию")) {
+                    if (!session::validCookie(sessionInput)) {
+                        sessionStatus="Некорректный POESESSID: 16–256 печатных символов без пробелов";
+                    } else {
+                        try {
+                            session::save(dataFolder,sessionInput);
+                            sessionCookie=sessionInput;
+                            sessionStatus="Cookie-сессия сохранена";
+                        } catch (...) { sessionStatus="Не удалось сохранить сессию (DPAPI)"; }
+                    }
+                    SecureZeroMemory(sessionInput,sizeof(sessionInput));
+                }
+            } else {
+                ImGui::TextColored(green,"Cookie-сессия сохранена");
+                ImGui::SameLine();
+                if (ImGui::Button("Отключить")) {
+                    session::remove(dataFolder);
+                    sessionCookie.clear();
+                    sessionStatus="Cookie-сессия отключена";
+                }
+            }
+            if (!sessionStatus.empty()) ImGui::TextDisabled("%s",sessionStatus.c_str());
+        }
 
         if (ImGui::CollapsingHeader("Технические данные"))
             for (auto& b:belts) ImGui::TextWrapped("%s",b.raw.c_str());
