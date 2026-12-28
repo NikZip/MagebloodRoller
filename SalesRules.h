@@ -60,6 +60,7 @@ constexpr void saleVerdicts(const roller::Rules& rules, const history::Sale* con
 constexpr int comboGroupCount(const roller::Rules& rules, const roller::Combo& combo) {
     int count=0;
     for (const auto& group:rules.groups) {
+        if (combo.noDup && group.duplicates>0) continue;
         bool all=true;
         for (int i=0;i<combo.size;++i) {
             bool found=false;
@@ -188,6 +189,20 @@ constexpr bool selfTest() {
     saleVerdicts(r9,ptrs.data(),ptrs.size(),out,cpr);
     if (out.size()!=1 || !out[0].valid || out[0].state!=SaleState::Conflict || out[0].rule!=0) return false;
     if (cpr.size()!=2 || cpr[0]!=1 || cpr[1]!=0) return false;
+    // (k) noDup-правило не конфликтует с поясом с дублями и конфликтует с plain-поясом.
+    roller::Rules rk; rk.addCombination({1,2},30,true);
+    history::Sale sd{}; sd.hasLegacy=true; sd.effect=30; sd.legacy={1,1,2,3};
+    history::Sale sp{}; sp.hasLegacy=true; sp.effect=30; sp.legacy={1,2,3,4};
+    if (saleVerdict(rk,sd).state!=SaleState::None) return false;
+    auto vp=saleVerdict(rk,sp);
+    if (vp.state!=SaleState::Conflict || vp.rule!=0) return false;
+    // comboGroupCount считает только группы без дублей
+    roller::Rules rg; rg.excludeGroup({1,2,3,3},30); rg.excludeGroup({1,2,3,4},30);
+    if (comboGroupCount(rg,roller::Combo{30,{1,2,-1,-1},2,true})!=1) return false;
+    // lowerCombosForSale понижает правила состава пояса без дублей
+    roller::Rules rl; rl.addCombination({1,2},30,true); rl.addCombination({1,2},40);
+    history::Sale sl{}; sl.hasLegacy=true; sl.effect=30; sl.legacy={1,2,3,4};
+    if (lowerCombosForSale(rl,sl)!=2 || rl.combinations[0].through!=29 || rl.combinations[1].through!=29) return false;
     return true;
 }
 static_assert(selfTest());
