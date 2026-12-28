@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cwctype>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -225,6 +226,40 @@ std::string currencyName(int index) {
         case 3: return "Mirror of Kalandra";
         default: return "Divine Orb";
     }
+}
+
+bool parseCookiePair(const std::wstring& text,std::string& out) {
+    std::wstring low(text);
+    for (auto& c:low) c=wchar_t(towlower(c));
+    auto extract=[&](std::wstring_view key)->std::string {
+        auto pos=low.find(key);
+        if (pos==std::wstring::npos) return {};
+        pos+=key.size();
+        std::string value;
+        while (pos<text.size()) {
+            auto c=text[pos];
+            if (c==L';'||c==L' '||c==L'\t'||c==L'\r'||c==L'\n'||c==L'"'||c==L'\'') break;
+            value+=char(c<128?c:'?');
+            ++pos;
+        }
+        return value;
+    };
+    auto poe=extract(L"poessid="), cf=extract(L"cf_clearance=");
+    if (poe.empty()||cf.empty()) return false;
+    out="POESESSID="+poe+"; cf_clearance="+cf;
+    return true;
+}
+bool readClipboardCookie(std::string& out) {
+    if (!OpenClipboard(nullptr)) return false;
+    bool ok=false;
+    if (auto data=GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* text=static_cast<const wchar_t*>(GlobalLock(data))) {
+            ok=parseCookiePair(text,out);
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return ok;
 }
 
 bool center(HWND window,const Snapshot& snap,const Item& i,POINT& pt) {
@@ -1343,24 +1378,36 @@ public:
         } else if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
 
         if (ImGui::CollapsingHeader("История продаж")) {
-            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Нужен cookie один раз: войдите на pathofexile2.com, затем F12 → Application → Cookies → https://pathofexile2.com и вставьте одной строкой: POESESSID=<значение>; cf_clearance=<значение>. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
-            if (sessionCookie.empty()) {
-                ImGui::SetNextItemWidth(320.0f);
-                ImGui::InputText("Cookie сессии##session",sessionInput,sizeof(sessionInput),ImGuiInputTextFlags_Password);
-                if (ImGui::Button("Сохранить сессию")) {
-                    if (!session::validCookie(sessionInput)) {
-                        sessionStatus="Некорректная кука: 16–4096 печатных символов";
-                    } else {
-                        try {
-                            session::save(dataFolder,sessionInput);
-                            sessionCookie=sessionInput;
-                            sessionStatus="Cookie-сессия сохранена";
-                        } catch (...) { sessionStatus="Не удалось сохранить сессию (DPAPI)"; }
-                    }
-                    SecureZeroMemory(sessionInput,sizeof(sessionInput));
+            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Кука нужна при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → скопируйте значения POESESSID и cf_clearance (можно скопировать всю строку Cookie как есть) и нажмите «Из буфера», либо вставьте вручную. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
+            ImGui::SetNextItemWidth(320.0f);
+            ImGui::InputText("Cookie сессии##session",sessionInput,sizeof(sessionInput),ImGuiInputTextFlags_Password);
+            if (ImGui::Button("Открыть сайт##cookie"))
+                ShellExecuteW(nullptr,L"open",L"https://pathofexile2.com/trade/history",nullptr,nullptr,SW_SHOWNORMAL);
+            ImGui::SameLine();
+            if (ImGui::Button("Из буфера##cookie")) {
+                std::string parsed;
+                if (readClipboardCookie(parsed)) {
+                    memcpy(sessionInput,parsed.c_str(),parsed.size()+1);
+                    sessionStatus="Куки взяты из буфера — нажмите «Сохранить сессию»";
+                } else {
+                    sessionStatus="В буфере нет пары POESESSID/cf_clearance — скопируйте их с pathofexile2.com";
                 }
-            } else {
-                ImGui::TextColored(green,"Cookie-сессия сохранена");
+            }
+            if (ImGui::Button("Сохранить сессию")) {
+                if (!session::validCookie(sessionInput)) {
+                    sessionStatus="Некорректная кука: 16–4096 печатных символов";
+                } else {
+                    try {
+                        session::save(dataFolder,sessionInput);
+                        sessionCookie=sessionInput;
+                        sessionStatus="Cookie-сессия сохранена";
+                    } catch (...) { sessionStatus="Не удалось сохранить сессию (DPAPI)"; }
+                }
+                SecureZeroMemory(sessionInput,sizeof(sessionInput));
+            }
+            if (!sessionCookie.empty()) {
+                ImGui::SameLine();
+                ImGui::TextColored(green,"Сохранена");
                 ImGui::SameLine();
                 if (ImGui::Button("Отключить")) {
                     session::remove(dataFolder);
