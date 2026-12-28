@@ -360,21 +360,10 @@ OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
     DeleteDC(mem);
     ReleaseDC(nullptr,screen);
     if (total==0 || black>total/2) return OmenState::Unknown;
-    return red>=16?OmenState::Armed:OmenState::NotArmed;
+    return red>=4?OmenState::Armed:OmenState::NotArmed;
 }
 
-bool rightClick(HWND window,POINT p) {
-    if (!window || GetForegroundWindow()!=window) return false;
-    auto abs=[&](POINT q){ return POINT{absoluteAxis(q.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN)),
-                                        absoluteAxis(q.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN))}; };
-    auto a=abs(p);
-    auto move=[&](POINT q){ auto e=mouseEvent(q.x,q.y,0); return SendInput(1,&e,sizeof(INPUT))==1; };
-    if (!move(a)) return false;
-    auto down=mouseEvent(a.x,a.y,MOUSEEVENTF_RIGHTDOWN);
-    if (SendInput(1,&down,sizeof(INPUT))!=1) return false;
-    auto up=mouseEvent(a.x,a.y,MOUSEEVENTF_RIGHTUP);
-    return SendInput(1,&up,sizeof(INPUT))==1;
-}
+
 
 
 
@@ -757,26 +746,18 @@ class Roller final : public PluginSDK::Plugin {
                 w=int(omen->ScreenW); h=int(omen->ScreenH);
             } else {
                 auto& grid=bag.Value.Grid;
-                if (!grid.Valid || grid.CellSize<1) { dbgLog("omen: нет ни rect, ни grid"); omenWarn="Omen: позиция не определена — не тронут"; continue; }
+                if (!grid.Valid || grid.CellSize<1) { dbgLog("omen: нет ни rect, ни grid"); omenWarn="Omen: позиция не определена — сними рамку вручную"; continue; }
                 pos={LONG(grid.GridScreenX+omen->SlotX*grid.CellSize),LONG(grid.GridScreenY+omen->SlotY*grid.CellSize)};
                 w=int(omen->Width*grid.CellSize); h=int(omen->Height*grid.CellSize);
             }
             std::string trace;
             auto state=omenArmed(window,pos,w,h,trace);
             dbgLog("omen: state="+std::to_string(int(state))+" "+trace);
-            if (state==OmenState::Unknown) {
-                omenWarn="Omen of the Blessed: состояние не прочитано — не тронут";
-                continue;
+            if (state==OmenState::Armed) {
+                omenWarn="Omen of the Blessed armed — сними красную рамку ПКМ и нажми снова";
+                return false;
             }
-            if (state==OmenState::NotArmed) continue;
-            dbgLog("omen: armed, кликаю ПКМ один раз");
-            POINT src{pos.x+w/2,pos.y+h/2};
-            if (!rightClick(window,src)) { dbgLog("omen: ПКМ не удался"); omenWarn="Omen armed — клик не прошёл, сними рамку вручную"; return false; }
-            Sleep(300);
-            std::string trace2;
-            auto state2=omenArmed(window,pos,w,h,trace2);
-            dbgLog("omen: после ПКМ state="+std::to_string(int(state2))+" "+trace2);
-            if (state2==OmenState::Armed) { omenWarn="Omen всё ещё armed — кликни по нему ПКМ вручную"; return false; }
+            if (state==OmenState::Unknown) omenWarn="Omen of the Blessed: состояние не прочитано — сними рамку вручную на всякий случай";
         }
         return true;
     }
@@ -785,7 +766,7 @@ class Roller final : public PluginSDK::Plugin {
         if (!ctx()->Game.IsInGame()) return stop("Войдите в игру");
         if (limit<0) return stop("Лимит не может быть отрицательным");
         omenWarn.clear();
-        if (!omenGuard(ctx()->Game.GetGameWindow())) return stop("Omen of the Blessed armed — снимите красную рамку вручную (ПКМ)");
+        if (!omenGuard(ctx()->Game.GetGameWindow())) return stop("Omen of the Blessed armed — сними красную рамку ПКМ и нажми снова");
         phase=Countdown;
         deadline=GetTickCount64()+(fromButton?5000:0);
         status="Закройте меню и вернитесь в игру. F9 — отмена";
@@ -1463,4 +1444,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.1","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.2","Nik","Automated rerolls with budget controls.")

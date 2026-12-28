@@ -124,7 +124,7 @@ struct Response { int status=0; std::string body; };
 inline Response request(const wchar_t* target,const wchar_t* method,const std::wstring& path,
                         const std::string& body,const wchar_t* headers) {
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
-    Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.1 (+https://github.com/NikZip/MagebloodRoller)",
+    Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.2 (+https://github.com/NikZip/MagebloodRoller)",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
     Handle server(WinHttpConnect(sess.get(),target,INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
     Handle req(WinHttpOpenRequest(server.get(),method,path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
