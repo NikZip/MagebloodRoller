@@ -1,0 +1,315 @@
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "Trade.h"
+#include "Roll.h"
+#include <cctype>
+#include <charconv>
+#include <set>
+
+namespace history {
+using Json=pricing::Json;
+using Array=pricing::Array;
+using Value=winrt::Windows::Data::Json::JsonValue;
+
+struct Sale {
+    std::string key;
+    std::string time;
+    int ilvl=0;
+    std::string league;
+    roller::Legacy legacy{};
+    bool hasLegacy=false;
+    int effect=-1;
+    int charms=0;
+    double amount=0;
+    std::string currency;
+};
+
+inline std::string lower(std::string_view s) {
+    std::string out(s);
+    for (auto& c:out) c=char(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+inline int legacyId(std::string_view text) {
+    auto name=lower(text);
+    if (name.starts_with("the ")) name=std::string_view(name).substr(4);
+    for (auto entry:roller::knownLegacy)
+        if (name==lower(entry.name)) return entry.id;
+    return -1;
+}
+
+inline void collectLegacies(const Array& mods,std::vector<int>& found) {
+    for (const auto& mod:mods) {
+        if (mod.ValueType()!=winrt::Windows::Data::Json::JsonValueType::String) continue;
+        auto text=lower(winrt::to_string(mod.GetString()));
+        size_t pos=0;
+        while ((pos=text.find("legacy of ",pos))!=std::string::npos) {
+            auto id=legacyId(std::string_view(text).substr(pos+10));
+            if (id>=0) found.push_back(id);
+            pos+=10;
+        }
+    }
+}
+
+inline int parseEffect(const Array& mods) {
+    for (const auto& mod:mods) {
+        if (mod.ValueType()!=winrt::Windows::Data::Json::JsonValueType::String) continue;
+        auto text=mod.GetString();
+        constexpr std::wstring_view marker=L"All Mage's Legacies have ";
+        auto pos=std::wstring_view(text).find(marker);
+        if (pos==std::wstring_view::npos) continue;
+        pos+=marker.size();
+        int value=0;
+        bool digits=false;
+        for (;pos<text.size();++pos) {
+            if (!std::isdigit(static_cast<unsigned char>(text[pos]))) break;
+            value=value*10+(text[pos]-'0');
+            digits=true;
+            if (value>100) break;
+        }
+        if (digits && value>=25 && value<=50) return value;
+    }
+    return -1;
+}
+
+inline int parseCharms(const Array& implicits) {
+    for (const auto& mod:implicits) {
+        if (mod.ValueType()!=winrt::Windows::Data::Json::JsonValueType::String) continue;
+        auto text=mod.GetString();
+        auto pos=std::wstring_view(text).find(L"Charm Slot");
+        if (pos==std::wstring_view::npos) continue;
+        for (size_t i=0;i<text.size();++i) {
+            if (!std::isdigit(static_cast<unsigned char>(text[i]))) continue;
+            int value=0;
+            bool digits=false;
+            for (size_t j=i;j<text.size() && std::isdigit(static_cast<unsigned char>(text[j]));++j) {
+                value=value*10+(text[j]-'0');
+                digits=true;
+                if (value>100) break;
+            }
+            if (digits && value>0 && value<=10) return value;
+        }
+    }
+    return 0;
+}
+
+inline bool isMageblood(const Json& item) {
+    auto name=item.GetNamedString(L"name",L"");
+    return name==L"Mageblood" || name==L"Волшебная кровь";
+}
+
+inline std::optional<Sale> parseSale(const Json& entry) {
+    Sale sale;
+    sale.key=winrt::to_string(entry.GetNamedString(L"item_id",L""));
+    sale.time=winrt::to_string(entry.GetNamedString(L"time",L""));
+    if (sale.key.empty() || sale.time.size()>40) return std::nullopt;
+    sale.key+=("|"+sale.time);
+    auto price=entry.GetNamedObject(L"price",nullptr);
+    if (!price || price.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) return std::nullopt;
+    sale.amount=price.GetNamedNumber(L"amount",0);
+    sale.currency=winrt::to_string(price.GetNamedString(L"currency",L""));
+    if (!(sale.amount>0 && sale.amount<=1e15 && std::isfinite(sale.amount)) || sale.currency.size()>64) return std::nullopt;
+    auto item=entry.GetNamedObject(L"item",nullptr);
+    if (!item || item.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) return std::nullopt;
+    if (!isMageblood(item)) return std::nullopt;
+    sale.ilvl=int(item.GetNamedNumber(L"ilvl",0));
+    sale.league=winrt::to_string(item.GetNamedString(L"league",L""));
+    std::vector<int> found;
+    for (const wchar_t* key:{L"explicitMods",L"fracturedMods",L"craftedMods",L"desecratedMods"})
+        collectLegacies(item.GetNamedArray(key),found);
+    if (found.size()==4) {
+        std::ranges::sort(found);
+        sale.hasLegacy=true;
+        std::copy(found.begin(),found.end(),sale.legacy.begin());
+        sale.effect=parseEffect(item.GetNamedArray(L"explicitMods"));
+        sale.charms=parseCharms(item.GetNamedArray(L"implicitMods"));
+    }
+    return sale;
+}
+
+inline std::vector<Sale> parseHistory(winrt::hstring text) {
+    std::vector<Sale> sales;
+    auto root=Json::Parse(text);
+    for (const auto& entry:root.GetNamedArray(L"result")) {
+        if (entry.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+        if (auto sale=parseSale(entry.GetObject())) sales.push_back(std::move(*sale));
+    }
+    return sales;
+}
+
+inline void put(Json& json,const wchar_t* key,const std::string& value) {
+    json.SetNamedValue(key,Value::CreateStringValue(winrt::to_hstring(value)));
+}
+inline void put(Json& json,const wchar_t* key,int value) {
+    json.SetNamedValue(key,Value::CreateNumberValue(value));
+}
+inline Json serialize(const Sale& sale) {
+    Json json;
+    put(json,L"key",sale.key);
+    put(json,L"time",sale.time);
+    put(json,L"ilvl",sale.ilvl);
+    put(json,L"league",sale.league);
+    put(json,L"effect",sale.effect);
+    put(json,L"charms",sale.charms);
+    json.SetNamedValue(L"amount",Value::CreateNumberValue(sale.amount));
+    put(json,L"currency",sale.currency);
+    Array legacy;
+    for (int id:sale.legacy) legacy.Append(Value::CreateNumberValue(id));
+    json.SetNamedValue(L"legacy",legacy);
+    json.SetNamedValue(L"hasLegacy",Value::CreateBooleanValue(sale.hasLegacy));
+    return json;
+}
+inline bool deserialize(const Json& json,Sale& sale) {
+    sale.key=winrt::to_string(json.GetNamedString(L"key",L""));
+    sale.time=winrt::to_string(json.GetNamedString(L"time",L""));
+    sale.ilvl=int(json.GetNamedNumber(L"ilvl",0));
+    sale.league=winrt::to_string(json.GetNamedString(L"league",L""));
+    sale.effect=int(json.GetNamedNumber(L"effect",-1));
+    sale.charms=int(json.GetNamedNumber(L"charms",0));
+    sale.amount=json.GetNamedNumber(L"amount",0);
+    sale.currency=winrt::to_string(json.GetNamedString(L"currency",L""));
+    sale.hasLegacy=json.GetNamedBoolean(L"hasLegacy",false);
+    auto legacy=json.GetNamedArray(L"legacy");
+    sale.legacy.fill(-1);
+    if (sale.key.empty() || sale.time.empty() || legacy.Size()!=4 ||
+        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64) return false;
+    for (unsigned i=0;i<4;++i) {
+        double v=legacy.GetNumberAt(i);
+        if (!(v>=-1 && v<=65535 && v==std::floor(v))) return false;
+        sale.legacy[i]=int(v);
+    }
+    return true;
+}
+
+inline std::filesystem::path cacheFile(const std::filesystem::path& dir) { return dir/L"sales_cache.json"; }
+
+inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& sales) {
+    struct Apartment {
+        Apartment(){winrt::init_apartment();}
+        ~Apartment(){winrt::uninit_apartment();}
+    } apartment;
+    Array rows;
+    for (const auto& sale:sales) rows.Append(serialize(sale));
+    Json root;
+    root.SetNamedValue(L"version",Value::CreateNumberValue(1));
+    root.SetNamedValue(L"sales",rows);
+    auto target=cacheFile(dir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir,ec);
+    auto temp=target;
+    temp+=L".tmp";
+    std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+    auto text=winrt::to_string(root.Stringify());
+    out.write(text.data(),std::streamsize(text.size()));
+    out.close();
+    if (ec || !out || !MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(temp,ec);
+        throw std::runtime_error("Не удалось записать sales_cache.json");
+    }
+}
+
+inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string& error) {
+    std::vector<Sale> sales;
+    struct Apartment {
+        Apartment(){winrt::init_apartment();}
+        ~Apartment(){winrt::uninit_apartment();}
+    } apartment;
+    auto target=cacheFile(dir);
+    std::error_code ec;
+    if (!std::filesystem::exists(target,ec)) {
+        if (ec) error="Недоступен sales_cache.json";
+        return sales;
+    }
+    auto size=std::filesystem::file_size(target,ec);
+    if (ec || size==0 || size>16777216) { error="Повреждён sales_cache.json"; return sales; }
+    std::ifstream in(target,std::ios::binary);
+    std::string data(size,'\0');
+    if (!in.read(data.data(),std::streamsize(size))) { error="Не читается sales_cache.json"; return sales; }
+    try {
+        auto root=Json::Parse(winrt::to_hstring(data));
+        std::set<std::string> seen;
+        for (const auto& row:root.GetNamedArray(L"sales")) {
+            if (row.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+            Sale sale;
+            if (!deserialize(row.GetObject(),sale) || !seen.insert(sale.key).second) continue;
+            sales.push_back(std::move(sale));
+        }
+    } catch (...) { error="Повреждён sales_cache.json"; return {}; }
+    return sales;
+}
+
+inline void merge(std::vector<Sale>& target,std::set<std::string>& keys,const std::vector<Sale>& incoming) {
+    for (const auto& sale:incoming)
+        if (keys.insert(sale.key).second) target.push_back(sale);
+}
+
+struct Result {
+    std::vector<Sale> sales;
+    std::string error;
+    bool unauthorized=false, rate=false, found=false;
+    uint64_t retryAfter=0;
+};
+
+inline Result fetch(const std::string& cookie,const std::string& league) {
+    Result result;
+    using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
+    try {
+        struct Apartment {
+            Apartment(){winrt::init_apartment();}
+            ~Apartment(){winrt::clear_factory_cache();winrt::uninit_apartment();}
+        } apartment;
+        Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.6.3 (+https://github.com/NikZip/MagebloodRoller)",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
+        Handle server(WinHttpConnect(sess.get(),L"www.pathofexile.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
+        auto path=L"/api/trade2/history/poe2/"+pricing::encode(league);
+        Handle req(WinHttpOpenRequest(server.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
+        auto headers=winrt::to_hstring(L"Accept: application/json\r\nCookie: POESESSID=")+winrt::to_hstring(cookie)+L"\r\n";
+        if (!sess || !server || !req ||
+            !WinHttpSetTimeouts(req.get(),5000,8000,10000,15000) ||
+            !WinHttpSendRequest(req.get(),headers.c_str(),-1,nullptr,0,0,0) ||
+            !WinHttpReceiveResponse(req.get(),nullptr))
+            throw std::runtime_error("Трейд недоступен");
+        DWORD code=0,size=sizeof(code);
+        WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&code,&size,nullptr);
+        if (code==401 || code==403) { result.unauthorized=true; return result; }
+        if (code==429) {
+            result.rate=true;
+            DWORD retry=0;size=sizeof(retry);
+            if (WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_RETRY_AFTER|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&retry,&size,nullptr) && retry)
+                result.retryAfter=retry;
+            return result;
+        }
+        if (code!=200) throw std::runtime_error("Трейд: HTTP "+std::to_string(code));
+        std::string data;
+        char buffer[16384];
+        DWORD n=0;
+        do {
+            if (!WinHttpReadData(req.get(),buffer,sizeof(buffer),&n) || data.size()+n>16777216)
+                throw std::runtime_error("Ошибка чтения истории трейда");
+            data.append(buffer,n);
+        } while (n);
+        result.sales=parseHistory(winrt::to_hstring(data));
+        result.found=true;
+    } catch (const std::runtime_error& e) { result.error=e.what(); }
+      catch (...) { result.error="Не удалось прочитать ответ трейда"; }
+    return result;
+}
+
+inline const Sale* bestFor(const std::vector<Sale>& sales,const roller::Legacy& values,int effect) {
+    auto key=roller::combination(values);
+    auto duplicates=roller::groupOf(values) && roller::groupOf(values)->duplicates>0;
+    const Sale* best=nullptr;
+    int bestGap=0;
+    for (const auto& sale:sales) {
+        if (!sale.hasLegacy || roller::combination(sale.legacy)!=key) continue;
+        if (duplicates) {
+            if (sale.effect<0) continue;
+            auto gap=std::abs(sale.effect-effect);
+            if (!best || gap<bestGap || (gap==bestGap && sale.time>best->time)) { best=&sale; bestGap=gap; }
+        } else if (!best || sale.time>best->time) best=&sale;
+    }
+    return best;
+}
+}

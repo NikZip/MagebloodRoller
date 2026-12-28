@@ -3,6 +3,7 @@
 #include "Roll.h"
 #include "Trade.h"
 #include "Session.h"
+#include "TradeHistory.h"
 #include "plugin_sdk/PluginUi.h"
 #include <cerrno>
 #include <charconv>
@@ -354,6 +355,55 @@ class Roller final : public PluginSDK::Plugin {
     std::vector<Sale> sales;
     std::string sessionCookie, sessionStatus;
     char sessionInput[288]{};
+    std::vector<history::Sale> historySales;
+    std::set<std::string> historyKeys;
+    std::future<history::Result> historyTask;
+    uint64_t historyNext=0;
+    std::string historyStatus;
+    char historyLeagueText[256]{};
+    void dbgLog(const std::string& text) {
+        if (dbg.is_open()) { dbg<<"history "<<text<<'\n'; dbg.flush(); }
+    }
+    std::string historyLeague() const {
+        if (!market.league.empty()) return market.league;
+        std::string_view text=historyLeagueText;
+        while (!text.empty() && (text.front()==' ' || text.front()=='\t')) text.remove_prefix(1);
+        while (!text.empty() && (text.back()==' ' || text.back()=='\t')) text.remove_suffix(1);
+        return std::string(text);
+    }
+    void historyTick(uint64_t now) {
+        if (historyTask.valid()) {
+            if (historyTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+            auto result=historyTask.get();
+            if (result.unauthorized) {
+                historyStatus="Сессия истекла. Введите новый POESESSID";
+                historyNext=now+1800000;
+                dbgLog("HTTP 401: сессия не принята");
+            } else if (result.rate) {
+                historyStatus="Лимит трейда. Повтор позже";
+                historyNext=now+(result.retryAfter?result.retryAfter:900)*1000+60000;
+                dbgLog("HTTP 429: пауза "+std::to_string(result.retryAfter)+" с");
+            } else if (!result.error.empty()) {
+                historyStatus=result.error;
+                historyNext=now+300000;
+                dbgLog("ошибка: "+result.error);
+            } else {
+                auto before=historySales.size();
+                history::merge(historySales,historyKeys,result.sales);
+                historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
+                historyNext=now+1200000;
+                try { history::saveCache(dataFolder,historySales); }
+                catch (...) { historyStatus="Не удалось записать sales_cache.json"; }
+                dbgLog("успех: всего "+std::to_string(historySales.size())+", новых +"+std::to_string(historySales.size()-before));
+            }
+        }
+        if (historyTask.valid() || now<historyNext) return;
+        if (sessionCookie.empty()) { historyStatus="Cookie-сессия не задана"; return; }
+        auto league=historyLeague();
+        if (league.empty()) { historyStatus="Лига истории не выбрана"; historyNext=now+60000; return; }
+        try { historyTask=std::async(std::launch::async,history::fetch,sessionCookie,league); }
+        catch (...) { historyStatus="Не удалось запустить загрузку истории"; historyNext=now+60000; }
+    }
     bool saleOpen=false, saleError=false;
     Legacy saleCombo{};
     double salePrice=0;
@@ -808,6 +858,13 @@ public:
         dbg.open(dir/L"debug.log",std::ios::trunc);
         try { sessionCookie=session::load(dir); } catch (...) { sessionCookie.clear(); }
         sessionStatus=sessionCookie.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
+        wchar_t histLeague[256]{};
+        GetPrivateProfileStringW(L"Roller",L"HistoryLeague",L"League",histLeague,256,file.c_str());
+        strcpy_s(historyLeagueText,winrt::to_string(histLeague).c_str());
+        std::string cacheError;
+        historySales=history::loadCache(dir,cacheError);
+        for (auto& sale:historySales) historyKeys.insert(sale.key);
+        if (!cacheError.empty()) historyStatus=cacheError;
     }
     void SaveSettings() override {
         if (!loadError.empty()) return;
@@ -819,10 +876,17 @@ public:
             !WritePrivateProfileStringW(L"Roller",L"ProxyMode",std::to_wstring(market.mode).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"TradeProxy",winrt::to_hstring(market.addresses).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"TradeLeague",winrt::to_hstring(market.league).c_str(),file.c_str()) ||
+            !WritePrivateProfileStringW(L"Roller",L"HistoryLeague",winrt::to_hstring(historyLeagueText).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"ShowPrices",showPrices?L"1":L"0",file.c_str()))
             status="Не удалось сохранить настройки. Они действуют до перезапуска";
     }
-    void OnDisable() override { stop("Отключено"); market.stop(); market.finish(GetTickCount64()); dbg.close(); }
+    void OnDisable() override {
+        stop("Отключено");
+        if (historyTask.valid()) historyTask.wait();
+        market.stop();
+        market.finish(GetTickCount64());
+        dbg.close();
+    }
     void DrawUI() override {
         if (!loadError.empty()) return;
         auto now=GetTickCount64();
@@ -833,6 +897,7 @@ public:
             return;
         }
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        historyTick(now);
         bool capture=PluginUi::IsCapturingHotkey();
         bool held=startKey && (GetAsyncKeyState(startKey)&0x8000);
         bool pressed=held && !startHeld && !capture; startHeld=held || capture;
@@ -1249,6 +1314,14 @@ public:
                 }
             }
             if (!sessionStatus.empty()) ImGui::TextDisabled("%s",sessionStatus.c_str());
+            ImGui::Spacing();
+            if (!market.league.empty()) ImGui::TextDisabled("Лига истории: %s (из настроек трейда)",market.league.c_str());
+            else {
+                ImGui::SetNextItemWidth(220.0f);
+                if (ImGui::InputText("Лига истории##hist",historyLeagueText,sizeof(historyLeagueText))) SaveSettings();
+            }
+            ImGui::Text("Загружено продаж из истории: %d",int(historySales.size()));
+            if (!historyStatus.empty()) ImGui::TextDisabled("%s",historyStatus.c_str());
         }
 
         if (ImGui::CollapsingHeader("Технические данные"))
