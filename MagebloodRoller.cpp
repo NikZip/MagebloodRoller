@@ -771,7 +771,7 @@ public:
             next=now+(phase==Idle?(showPrices?150:750):timing[speed].poll);
             refresh();
             if (phase!=Idle) advance(window,now);
-            else if (showPrices && active && (market.leagues.empty() || (funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid)))
+            if (showPrices && (market.leagues.empty() || (funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid)))
                 market.update(belts,rules,now);
         }
         if (showPrices && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
@@ -1115,4 +1115,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.5.5","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.5.6","Nik","Automated rerolls with budget controls.")
