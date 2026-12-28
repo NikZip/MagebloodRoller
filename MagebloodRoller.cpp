@@ -303,19 +303,26 @@ bool sendMouse(HWND window,POINT p,MouseAction action) {
 
 enum class OmenState { Armed, NotArmed, Unknown };
 
-OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item) {
-    if (!item.ScreenValid || !window) return OmenState::Unknown;
+OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item,std::string& trace) {
+    trace="rect="+std::to_string(int(item.ScreenX))+","+std::to_string(int(item.ScreenY))+
+          " "+std::to_string(int(item.ScreenW))+"x"+std::to_string(int(item.ScreenH))+
+          " valid="+std::to_string(int(item.ScreenValid));
+    if (!item.ScreenValid || !window) { trace+=" fail=no-rect"; return OmenState::Unknown; }
     int w=int(item.ScreenW), h=int(item.ScreenH);
-    if (w<8 || h<8 || w>512 || h>512) return OmenState::Unknown;
+    if (w<8 || h<8 || w>512 || h>512) { trace+=" fail=size"; return OmenState::Unknown; }
     POINT origin{};
-    if (!ClientToScreen(window,&origin)) return OmenState::Unknown;
+    if (!ClientToScreen(window,&origin)) { trace+=" fail=no-client-origin"; return OmenState::Unknown; }
+    trace+=" origin="+std::to_string(origin.x)+","+std::to_string(origin.y);
     HDC screen=GetDC(nullptr);
-    if (!screen) return OmenState::Unknown;
+    if (!screen) { trace+=" fail=no-dc"; return OmenState::Unknown; }
     HDC mem=CreateCompatibleDC(screen);
     HBITMAP bmp=CreateCompatibleBitmap(screen,w,h);
     HGDIOBJ old=SelectObject(mem,bmp);
     int red=0,black=0,total=0;
-    if (BitBlt(mem,0,0,w,h,screen,origin.x+int(item.ScreenX),origin.y+int(item.ScreenY),SRCCOPY)) {
+    int capX=origin.x+int(item.ScreenX), capY=origin.y+int(item.ScreenY);
+    if (!BitBlt(mem,0,0,w,h,screen,capX,capY,SRCCOPY)) {
+        trace+=" fail=bitblt at "+std::to_string(capX)+","+std::to_string(capY);
+    } else {
         BITMAPINFO info{};
         info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth=w;
@@ -323,7 +330,9 @@ OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item) {
         info.bmiHeader.biPlanes=1;
         info.bmiHeader.biBitCount=32;
         std::vector<BYTE> bits(size_t(w)*h*4,0);
-        if (GetDIBits(mem,bmp,0,h,bits.data(),&info,DIB_RGB_COLORS)) {
+        if (!GetDIBits(mem,bmp,0,h,bits.data(),&info,DIB_RGB_COLORS)) {
+            trace+=" fail=dibits";
+        } else {
             for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
                 if (x>4 && x<w-5 && y>4 && y<h-5) continue;
                 auto px=&bits[(size_t(y)*w+x)*4];
@@ -332,6 +341,7 @@ OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item) {
                 if (r==0 && g==0 && b==0) ++black;
                 else if (r>=150 && g<=80 && b<=80) ++red;
             }
+            trace+=" red="+std::to_string(red)+" black="+std::to_string(black)+" total="+std::to_string(total);
         }
     }
     SelectObject(mem,old);
@@ -752,10 +762,11 @@ class Roller final : public PluginSDK::Plugin {
                 omens.push_back(&it);
         if (omens.empty()) return true;
         for (const auto* omen:omens) {
-            auto state=omenArmed(window,*omen);
+            std::string trace;
+            auto state=omenArmed(window,*omen,trace);
+            dbgLog("omen: state="+std::to_string(int(state))+" "+trace);
             if (state==OmenState::Unknown) {
                 omenWarn="Omen of the Blessed: состояние не прочитано — не тронут";
-                dbgLog("omen: captura unknown, не трогаю");
                 continue;
             }
             if (state==OmenState::NotArmed) continue;
@@ -1459,4 +1470,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.7","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.8","Nik","Automated rerolls with budget controls.")
