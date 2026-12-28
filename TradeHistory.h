@@ -6,6 +6,7 @@
 #include "Roll.h"
 #include <cctype>
 #include <charconv>
+#include <filesystem>
 #include <set>
 
 namespace history {
@@ -24,12 +25,56 @@ struct Sale {
     int charms=0;
     double amount=0;
     std::string currency;
+    double base=0;
 };
 
 inline std::string lower(std::string_view s) {
     std::string out(s);
     for (auto& c:out) c=char(std::tolower(static_cast<unsigned char>(c)));
     return out;
+}
+
+// "[LegacyOfSilver|Silver]" -> "Silver", "[Charm]" -> "Charm"; plain text passes through
+inline std::wstring stripTags(std::wstring_view text) {
+    std::wstring out;
+    size_t open=std::wstring_view::npos, bar=open;
+    for (size_t i=0;i<text.size();++i) {
+        auto c=text[i];
+        if (open==std::wstring_view::npos) {
+            if (c==L'[') open=i;
+            else out+=c;
+        } else if (c==L'|') bar=i;
+        else if (c==L']') {
+            auto start=bar==std::wstring_view::npos?open+1:bar+1;
+            out.append(text,start==std::wstring_view::npos?i:start,i-start);
+            open=bar=std::wstring_view::npos;
+        }
+    }
+    return out;
+}
+
+inline int readInt(std::wstring_view text,size_t& pos,int limit) {
+    int value=0;
+    bool digits=false;
+    for (;pos<text.size();++pos) {
+        if (!std::isdigit(static_cast<unsigned char>(text[pos]))) break;
+        value=value*10+(text[pos]-'0');
+        digits=true;
+        if (value>limit) break;
+    }
+    return digits?value:-1;
+}
+
+// боевая история отдаёт моды объектами {"description":"..."}, старые — строками
+inline std::wstring modText(winrt::Windows::Data::Json::IJsonValue mod) {
+    if (mod.ValueType()==winrt::Windows::Data::Json::JsonValueType::String) return std::wstring(winrt::to_hstring(mod.GetString()));
+    if (mod.ValueType()==winrt::Windows::Data::Json::JsonValueType::Object) {
+        auto obj=mod.GetObject();
+        auto text=obj.GetNamedString(L"description",L"");
+        if (text.empty()) text=obj.GetNamedString(L"text",L"");
+        return std::wstring(text);
+    }
+    return {};
 }
 
 inline int legacyId(std::string_view text) {
@@ -42,11 +87,12 @@ inline int legacyId(std::string_view text) {
 
 inline void collectLegacies(const Array& mods,std::vector<int>& found) {
     for (const auto& mod:mods) {
-        if (mod.ValueType()!=winrt::Windows::Data::Json::JsonValueType::String) continue;
-        auto text=lower(winrt::to_string(mod.GetString()));
+        auto text=lower(winrt::to_string(stripTags(modText(mod))));
         size_t pos=0;
         while ((pos=text.find("legacy of ",pos))!=std::string::npos) {
-            auto id=legacyId(std::string_view(text).substr(pos+10));
+            auto name=std::string_view(text).substr(pos+10);
+            while (!name.empty() && (name.back()==' ' || name.back()=='\r' || name.back()=='\n' || name.back()=='\t')) name.remove_suffix(1);
+            auto id=legacyId(name);
             if (id>=0) found.push_back(id);
             pos+=10;
         }
@@ -55,42 +101,27 @@ inline void collectLegacies(const Array& mods,std::vector<int>& found) {
 
 inline int parseEffect(const Array& mods) {
     for (const auto& mod:mods) {
-        if (mod.ValueType()!=winrt::Windows::Data::Json::JsonValueType::String) continue;
-        auto text=mod.GetString();
+        auto text=stripTags(modText(mod));
         constexpr std::wstring_view marker=L"All Mage's Legacies have ";
         auto pos=std::wstring_view(text).find(marker);
         if (pos==std::wstring_view::npos) continue;
         pos+=marker.size();
-        int value=0;
-        bool digits=false;
-        for (;pos<text.size();++pos) {
-            if (!std::isdigit(static_cast<unsigned char>(text[pos]))) break;
-            value=value*10+(text[pos]-'0');
-            digits=true;
-            if (value>100) break;
-        }
-        if (digits && value>=25 && value<=50) return value;
+        auto value=readInt(text,pos,100);
+        if (value<0 || value<25 || value>50) continue;
+        if (pos<text.size() && text[pos]==L'%') return value;
     }
     return -1;
 }
 
 inline int parseCharms(const Array& implicits) {
     for (const auto& mod:implicits) {
-        if (mod.ValueType()!=winrt::Windows::Data::Json::JsonValueType::String) continue;
-        auto text=mod.GetString();
-        auto pos=std::wstring_view(text).find(L"Charm Slot");
-        if (pos==std::wstring_view::npos) continue;
-        for (size_t i=0;i<text.size();++i) {
-            if (!std::isdigit(static_cast<unsigned char>(text[i]))) continue;
-            int value=0;
-            bool digits=false;
-            for (size_t j=i;j<text.size() && std::isdigit(static_cast<unsigned char>(text[j]));++j) {
-                value=value*10+(text[j]-'0');
-                digits=true;
-                if (value>100) break;
-            }
-            if (digits && value>0 && value<=10) return value;
-        }
+        auto text=stripTags(modText(mod));
+        constexpr std::wstring_view marker=L"Has ";
+        if (!std::wstring_view(text).starts_with(marker)) continue;
+        size_t pos=marker.size();
+        auto value=readInt(text,pos,10);
+        if (value<=0) continue;
+        if (std::wstring_view(text).substr(pos).starts_with(L" Charm Slot")) return value;
     }
     return 0;
 }
@@ -118,13 +149,13 @@ inline std::optional<Sale> parseSale(const Json& entry) {
     sale.league=winrt::to_string(item.GetNamedString(L"league",L""));
     std::vector<int> found;
     for (const wchar_t* key:{L"explicitMods",L"fracturedMods",L"craftedMods",L"desecratedMods"})
-        collectLegacies(item.GetNamedArray(key),found);
+        collectLegacies(item.GetNamedArray(key,Array()),found);
     if (found.size()==4) {
         std::ranges::sort(found);
         sale.hasLegacy=true;
         std::copy(found.begin(),found.end(),sale.legacy.begin());
-        sale.effect=parseEffect(item.GetNamedArray(L"explicitMods"));
-        sale.charms=parseCharms(item.GetNamedArray(L"implicitMods"));
+        sale.effect=parseEffect(item.GetNamedArray(L"explicitMods",Array()));
+        sale.charms=parseCharms(item.GetNamedArray(L"implicitMods",Array()));
     }
     return sale;
 }
@@ -132,7 +163,7 @@ inline std::optional<Sale> parseSale(const Json& entry) {
 inline std::vector<Sale> parseHistory(winrt::hstring text) {
     std::vector<Sale> sales;
     auto root=Json::Parse(text);
-    for (const auto& entry:root.GetNamedArray(L"result")) {
+    for (const auto& entry:root.GetNamedArray(L"result",Array())) {
         if (entry.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
         if (auto sale=parseSale(entry.GetObject())) sales.push_back(std::move(*sale));
     }
@@ -155,6 +186,7 @@ inline Json serialize(const Sale& sale) {
     put(json,L"charms",sale.charms);
     json.SetNamedValue(L"amount",Value::CreateNumberValue(sale.amount));
     put(json,L"currency",sale.currency);
+    json.SetNamedValue(L"base",Value::CreateNumberValue(sale.base));
     Array legacy;
     for (int id:sale.legacy) legacy.Append(Value::CreateNumberValue(id));
     json.SetNamedValue(L"legacy",legacy);
@@ -170,11 +202,13 @@ inline bool deserialize(const Json& json,Sale& sale) {
     sale.charms=int(json.GetNamedNumber(L"charms",0));
     sale.amount=json.GetNamedNumber(L"amount",0);
     sale.currency=winrt::to_string(json.GetNamedString(L"currency",L""));
+    sale.base=json.GetNamedNumber(L"base",0);
     sale.hasLegacy=json.GetNamedBoolean(L"hasLegacy",false);
-    auto legacy=json.GetNamedArray(L"legacy");
+    auto legacy=json.GetNamedArray(L"legacy",Array());
     sale.legacy.fill(-1);
     if (sale.key.empty() || sale.time.empty() || legacy.Size()!=4 ||
-        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64) return false;
+        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64 ||
+        !(sale.base>=0 && sale.base<=1e15)) return false;
     for (unsigned i=0;i<4;++i) {
         double v=legacy.GetNumberAt(i);
         if (!(v>=-1 && v<=65535 && v==std::floor(v))) return false;
@@ -262,10 +296,10 @@ inline Result fetch(const std::string& cookie,const std::string& league) {
         } apartment;
         Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.6.3 (+https://github.com/NikZip/MagebloodRoller)",
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
-        Handle server(WinHttpConnect(sess.get(),L"www.pathofexile.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
-        auto path=L"/api/trade2/history/poe2/"+pricing::encode(league);
+        Handle server(WinHttpConnect(sess.get(),L"pathofexile2.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
+        auto path=L"/api/trade/history/poe2/"+pricing::encode(league);
         Handle req(WinHttpOpenRequest(server.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
-        auto headers=winrt::to_hstring(L"Accept: application/json\r\nCookie: POESESSID=")+winrt::to_hstring(cookie)+L"\r\n";
+        auto headers=winrt::to_hstring(L"Accept: application/json\r\nCookie: ")+winrt::to_hstring(cookie)+L"\r\n";
         if (!sess || !server || !req ||
             !WinHttpSetTimeouts(req.get(),5000,8000,10000,15000) ||
             !WinHttpSendRequest(req.get(),headers.c_str(),-1,nullptr,0,0,0) ||

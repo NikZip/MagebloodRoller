@@ -31,6 +31,7 @@ inline Json serialize(const history::Sale& sale) {
     history::put(json,L"charms",sale.charms);
     json.SetNamedValue(L"amount",Value::CreateNumberValue(sale.amount));
     history::put(json,L"currency",sale.currency);
+    json.SetNamedValue(L"base",Value::CreateNumberValue(sale.base));
     json.SetNamedValue(L"hasLegacy",Value::CreateBooleanValue(sale.hasLegacy));
     Array legacy;
     for (int id:sale.legacy) legacy.Append(Value::CreateNumberValue(id));
@@ -47,8 +48,9 @@ inline std::optional<history::Sale> deserialize(const Json& json) {
     sale.charms=int(json.GetNamedNumber(L"charms",0));
     sale.amount=json.GetNamedNumber(L"amount",0);
     sale.currency=winrt::to_string(json.GetNamedString(L"currency",L""));
+    sale.base=json.GetNamedNumber(L"base",0);
     sale.hasLegacy=json.GetNamedBoolean(L"hasLegacy",false);
-    auto legacy=json.GetNamedArray(L"legacy");
+    auto legacy=json.GetNamedArray(L"legacy",Array());
     sale.legacy.fill(-1);
     if (sale.key.empty() || sale.time.empty() || sale.time.size()>40 || legacy.Size()!=4 ||
         !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64) return std::nullopt;

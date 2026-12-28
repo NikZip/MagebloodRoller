@@ -32,11 +32,11 @@ inline std::string unprotect(const std::string& input) {
     return out;
 }
 inline bool validCookie(std::string_view s) {
-    return s.size()>=16 && s.size()<=256 && std::ranges::none_of(s,[](unsigned char c){return c<33 || c>126;});
+    return s.size()>=16 && s.size()<=4096 && std::ranges::none_of(s,[](unsigned char c){return c<32 || c>126;});
 }
 inline std::filesystem::path file(const std::filesystem::path& dir) { return dir/L"session.dp"; }
 inline void save(const std::filesystem::path& dir,const std::string& cookie) {
-    if (!validCookie(cookie)) throw std::runtime_error("Некорректный POESESSID");
+    if (!validCookie(cookie)) throw std::runtime_error("Некорректная кука сессии");
     auto target=file(dir);
     std::error_code ec;
     std::filesystem::create_directories(dir,ec);

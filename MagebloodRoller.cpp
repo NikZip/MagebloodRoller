@@ -331,6 +331,18 @@ class Roller final : public PluginSDK::Plugin {
                 draw->AddRectFilled({pos.x-2,pos.y-1},{pos.x+size.x*scale+2,pos.y+size.y*scale+1},IM_COL32(0,0,0,200),2);
                 draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,exact?IM_COL32(80,255,110,255):IM_COL32(255,225,45,255),text.c_str());
             }
+            const history::Sale* sold=history::bestFor(historySales,belt.values,belt.effect);
+            if (sold && (sold->currency.empty()||history::lower(sold->currency)=="divine")) {
+                auto group=groupOf(belt.values);
+                auto text=formatAmount(sold->amount);
+                if (group && group->duplicates>0 && sold->effect>=0) text+="-"+std::to_string(sold->effect)+"%";
+                float h=it->ScreenValid?it->ScreenH:it->Height*grid.CellSize;
+                auto size=ImGui::CalcTextSize(text.c_str());
+                float scale=(std::min)(1.0f,(w/2-5)/(std::max)(1.0f,size.x));
+                ImVec2 pos{x+w/2-size.x*scale/2,y+h-size.y*scale-3};
+                draw->AddRectFilled({pos.x-2,pos.y-1},{pos.x+size.x*scale+2,pos.y+size.y*scale+1},IM_COL32(0,0,0,200),2);
+                draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,IM_COL32(255,255,255,255),text.c_str());
+            }
         }
     }
     int completed=0, planned=0;
@@ -355,7 +367,7 @@ class Roller final : public PluginSDK::Plugin {
     std::vector<Legacy> marked;
     std::vector<Sale> sales;
     std::string sessionCookie, sessionStatus;
-    char sessionInput[288]{};
+    char sessionInput[4200]{};
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
     std::future<history::Result> historyTask;
@@ -412,7 +424,7 @@ class Roller final : public PluginSDK::Plugin {
             if (historyTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
             auto result=historyTask.get();
             if (result.unauthorized) {
-                historyStatus="Сессия истекла. Введите новый POESESSID";
+                historyStatus="Cookie отклонён (401): сессия истекла. Введите заново с pathofexile2.com (POESESSID + cf_clearance)";
                 historyNext=now+1800000;
                 dbgLog("HTTP 401: сессия не принята");
             } else if (result.rate) {
@@ -425,6 +437,8 @@ class Roller final : public PluginSDK::Plugin {
                 dbgLog("ошибка: "+result.error);
             } else {
                 auto before=historySales.size();
+                auto base=market.base?*market.base:0;
+                for (auto& sale:result.sales) if (!sale.base) sale.base=base;
                 history::merge(historySales,historyKeys,result.sales);
                 historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
                 historyNext=now+1200000;
@@ -1329,13 +1343,13 @@ public:
         } else if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
 
         if (ImGui::CollapsingHeader("История продаж")) {
-            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile.com. Нужен POESESSID один раз: F12 в браузере → Application → Cookies → pathofexile.com → POESESSID. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
+            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Нужен cookie один раз: войдите на pathofexile2.com, затем F12 → Application → Cookies → https://pathofexile2.com и вставьте одной строкой: POESESSID=<значение>; cf_clearance=<значение>. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
             if (sessionCookie.empty()) {
                 ImGui::SetNextItemWidth(320.0f);
-                ImGui::InputText("POESESSID##session",sessionInput,sizeof(sessionInput),ImGuiInputTextFlags_Password);
+                ImGui::InputText("Cookie сессии##session",sessionInput,sizeof(sessionInput),ImGuiInputTextFlags_Password);
                 if (ImGui::Button("Сохранить сессию")) {
                     if (!session::validCookie(sessionInput)) {
-                        sessionStatus="Некорректный POESESSID: 16–256 печатных символов без пробелов";
+                        sessionStatus="Некорректная кука: 16–4096 печатных символов";
                     } else {
                         try {
                             session::save(dataFolder,sessionInput);
@@ -1363,6 +1377,19 @@ public:
             }
             ImGui::Text("Загружено продаж из истории: %d",int(historySales.size()));
             if (!historyStatus.empty()) ImGui::TextDisabled("%s",historyStatus.c_str());
+            {
+                auto sorted=historySales;
+                std::ranges::sort(sorted,[](const auto& a,const auto& b){return a.time>b.time;});
+                for (size_t i=0;i<(std::min)(sorted.size(),size_t(20));++i) {
+                    const auto& sale=sorted[i];
+                    auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
+                    if (sale.hasLegacy)
+                        ImGui::TextDisabled("%s  %s %s — %s, %d%%",when.c_str(),formatAmount(sale.amount).c_str(),
+                            sale.currency.c_str(),describeSorted(sale.legacy).c_str(),sale.effect);
+                    else
+                        ImGui::TextDisabled("%s  %s %s — нет модов",when.c_str(),formatAmount(sale.amount).c_str(),sale.currency.c_str());
+                }
+            }
             ImGui::Separator();
             ImGui::TextUnformatted("Синхронизация продаж между друзьями (Firebase)");
             if (account.uid.empty()) {
