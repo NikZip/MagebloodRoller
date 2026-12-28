@@ -951,17 +951,24 @@ public:
         if (proxyMode<0 || proxyMode>3) proxyMode=0;
         dbg.close();
         dbg.open(dir/L"debug.log",std::ios::trunc);
-        try { sessionCookie=session::load(dir); } catch (...) { sessionCookie.clear(); }
-        sessionStatus=sessionCookie.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
-        wchar_t histLeague[256]{};
-        GetPrivateProfileStringW(L"Roller",L"HistoryLeague",L"League",histLeague,256,file.c_str());
-        strcpy_s(historyLeagueText,winrt::to_string(histLeague).c_str());
-        std::string cacheError;
-        historySales=history::loadCache(dir,cacheError);
-        for (auto& sale:historySales) historyKeys.insert(sale.key);
-        if (!cacheError.empty()) historyStatus=cacheError;
-        try { account=salesync::loadAccount(dir); } catch (...) { account={}; }
-        if (!account.uid.empty()) { syncStatus="Firebase: аккаунт подключён"; syncNext=0; }
+        dbgLog("enable: старт");
+        try {
+            try { sessionCookie=session::load(dir); } catch (...) { sessionCookie.clear(); }
+            sessionStatus=sessionCookie.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
+            wchar_t histLeague[256]{};
+            GetPrivateProfileStringW(L"Roller",L"HistoryLeague",L"League",histLeague,256,file.c_str());
+            strncpy_s(historyLeagueText,winrt::to_string(histLeague).c_str(),_TRUNCATE);
+            dbgLog("enable: league");
+            std::string cacheError;
+            historySales=history::loadCache(dir,cacheError);
+            for (auto& sale:historySales) historyKeys.insert(sale.key);
+            if (!cacheError.empty()) historyStatus=cacheError;
+            dbgLog("enable: кэш прочитан, продаж "+std::to_string(historySales.size()));
+            try { account=salesync::loadAccount(dir); } catch (...) { account={}; }
+            if (!account.uid.empty()) { syncStatus="Firebase: аккаунт подключён"; syncNext=0; }
+        } catch (const std::exception& e) { historyStatus=std::string("Ошибка включения: ")+e.what(); }
+          catch (...) { historyStatus="Ошибка включения"; }
+        dbgLog("enable: готово");
     }
     void SaveSettings() override {
         if (!loadError.empty()) return;
@@ -1496,4 +1503,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.5","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.6","Nik","Automated rerolls with budget controls.")

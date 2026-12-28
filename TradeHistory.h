@@ -246,6 +246,7 @@ inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& 
 
 inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string& error) {
     std::vector<Sale> sales;
+    try {
     struct Apartment {
         Apartment(){winrt::init_apartment();}
         ~Apartment(){winrt::uninit_apartment();}
@@ -272,6 +273,7 @@ inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string&
         }
     } catch (...) { error="Повреждён sales_cache.json"; return {}; }
     return sales;
+    } catch (...) { error="Не удалось прочитать кэш продаж"; return {}; }
 }
 
 inline void merge(std::vector<Sale>& target,std::set<std::string>& keys,const std::vector<Sale>& incoming) {
