@@ -255,6 +255,9 @@ class Roller final : public PluginSDK::Plugin {
     Rules rules;
     int startKey=VK_F8;
     bool showPrices=false;
+    std::ofstream dbg;
+    std::string lastGates,lastDispatch,lastReply;
+    uint64_t lastDbg=0;
     pricing::Market market;
     char proxyText[512]{};
     int proxyMode=0;
@@ -718,6 +721,11 @@ public:
         market.configure(proxyMode,proxyText);
         if (proxyMode<0 || proxyMode>3) proxyMode=0;
         loadJournal();
+        dbg.close();
+        auto log=DirectoryPath()/L"config"/L"debug.log";
+        std::error_code ec;
+        std::filesystem::create_directories(log.parent_path(),ec);
+        dbg.open(log,std::ios::trunc);
     }
     void SaveSettings() override {
         if (DirectoryPath().empty()) return;
@@ -732,7 +740,7 @@ public:
             !WritePrivateProfileStringW(L"Roller",L"ShowPrices",showPrices?L"1":L"0",file.c_str()))
             status="Не удалось сохранить настройки. Они действуют до перезапуска";
     }
-    void OnDisable() override { stop("Отключено"); market.stop(); market.finish(GetTickCount64()); }
+    void OnDisable() override { stop("Отключено"); market.stop(); market.finish(GetTickCount64()); dbg.close(); }
     void DrawUI() override {
         auto now=GetTickCount64();
         if (phase==Idle) market.finish(now);
@@ -770,6 +778,16 @@ public:
         if (now>=next) {
             next=now+(phase==Idle?(showPrices?150:750):timing[speed].poll);
             refresh();
+            if (dbg.is_open()) {
+                auto gates="gates phase="+std::to_string(phase)+" showPrices="+std::to_string(showPrices)+
+                    " leagues="+std::to_string(market.leagues.size())+
+                    " bagReady="+std::to_string(funds[Bag].snap.Ready&&funds[Bag].snap.Value.Grid.Valid)+
+                    " belts="+std::to_string(belts.size())+" | "+market.debugLine();
+                if (gates!=lastGates || now-lastDbg>5000) { lastGates=gates; lastDbg=now; dbg<<gates<<'\n'; }
+                if (market.dbgDispatch!=lastDispatch) { lastDispatch=market.dbgDispatch; dbg<<market.dbgDispatch<<'\n'; }
+                if (market.dbgReply!=lastReply) { lastReply=market.dbgReply; dbg<<market.dbgReply<<'\n'; }
+                dbg.flush();
+            }
             if (phase!=Idle) advance(window,now);
             if (showPrices && (market.leagues.empty() || (funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid)))
                 market.update(belts,rules,now);
@@ -1115,4 +1133,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.5.8","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.5.9","Nik","Automated rerolls with budget controls.")

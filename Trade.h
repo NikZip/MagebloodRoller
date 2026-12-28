@@ -61,7 +61,7 @@ struct Client {
     std::string proxy;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
-    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.5.8 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.5.9 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
     Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
@@ -179,6 +179,16 @@ struct Market {
         return pool.size();
     }
     bool changed=false;
+    std::string dbgDispatch,dbgReply;
+    std::string debugLine() const {
+        auto t=Budget::now();
+        const Budget* b=pool.empty()?nullptr:store.find(pool[cursor]);
+        return "task="+std::to_string(task.valid())+" leagues="+std::to_string(leagues.size())+
+            " cache="+std::to_string(cache.size())+" cursor="+std::to_string(cursor)+
+            " retryAt="+std::to_string(pool.empty()?0:health[cursor].retryAt)+
+            " budget5m="+(b?std::to_string(b->used(t,300)):"0")+
+            " until="+(b?std::to_string(b->until(t)):"0");
+    }
     void configure(int value,std::string text) {
         mode=value;
         pool=routes(mode,text).value_or(Routes{});
@@ -192,6 +202,8 @@ struct Market {
     void finish(uint64_t now) {
         if (!task.valid() || task.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
         auto r=task.get();
+        dbgReply="reply error='"+r.error+"' delay="+std::to_string(r.delay)+" offline="+std::to_string(r.offline)+
+            " rate="+std::to_string(r.rate)+" amount="+(r.amount?*r.amount>0?"yes":"null":"-")+" cache="+std::to_string(cache.size()+1);
         if (!changed && !pool.empty()) {
             health[cursor]={r.elapsed,r.offline?now+30000:0,true,r.error.empty()};
             if (r.rate) health[cursor].retryAt=(std::max)(health[cursor].retryAt,now+r.delay+1000);
@@ -253,6 +265,9 @@ struct Market {
             store.get(pool[cursor]).reserve();
             store.save();
         }
+        dbgDispatch="dispatch route='"+pool[cursor]+"' league="+pendingLeague+
+            " dups="+std::to_string(pending.group.duplicates)+" effectMin="+std::to_string(pending.effectMin)+
+            " exact="+std::to_string(pending.exact)+" charms="+std::to_string(pending.charmMin);
         try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pool[cursor]);}
         catch (...) {error="Не удалось запустить поиск";next=now+30000;}
     }
