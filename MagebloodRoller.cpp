@@ -1081,80 +1081,6 @@ public:
         }
         const bool idle=phase==Idle;
         const ImVec4 red(1.0f,0.62f,0.56f,1.0f), green(0.56f,0.85f,0.70f,1.0f);
-        ImGui::Text("Divine Orb: рюкзак %d | вкладка %d | потрачено %d",funds[0].total,funds[1].total,spent);
-        ImGui::BeginDisabled(!idle);
-        ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала валютная вкладка)\0");
-        if (mode!=Bag && !stashHint.empty()) ImGui::TextWrapped("%s",stashHint.c_str());
-        ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
-        ImGui::InputInt("Лимит (0 = без лимита)",&limit);
-        if (limit<0) limit=0;
-        ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
-        int key=startKey;
-        if (PluginUi::HotkeyCapture("##startKey",&key,"Нажмите и выберите клавишу",false)) {
-            if (key==VK_F9 || key==VK_RBUTTON || key==VK_LBUTTON || (key>=VK_LSHIFT && key<=VK_RMENU))
-                status="Эта клавиша зарезервирована. Выберите другую";
-            else { startKey=key; status.clear(); SaveSettings(); }
-        }
-        if (!limit) ImGui::Text("Без лимита. Доступно: %d Divine Orb",available());
-
-        if (ImGui::Button("Старт через 5 секунд")) requestStart(true);
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Стоп (F9)")) stop("Остановлено");
-        if (phase==Idle) ImGui::TextDisabled("После старта закройте меню Fixer и оставьте рюкзак открытым.");
-        if (phase==Countdown) ImGui::Text("До запуска: %d с",int((deadline-(std::min)(deadline,uint64_t(GetTickCount64()))+999)/1000));
-        if (!status.empty()) ImGui::TextWrapped("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
-
-        if (ImGui::Checkbox("Показывать цену",&showPrices)) SaveSettings();
-        if (showPrices) {
-            ImGui::TextWrapped("Div: слева жёлтым — от эффекта минус 3 п. п. (без дублей — любой), справа зелёным — точный процент, если нет лотов — выше.");
-            if (!market.leagues.empty() && ImGui::BeginCombo("Лига трейда",market.league.c_str())) {
-                for (auto& league:market.leagues) if (ImGui::Selectable(league.c_str(),league==market.league)) {
-                    market.select(league);
-                    SaveSettings();
-                }
-                ImGui::EndCombo();
-            }
-            if (ImGui::TreeNode("Подключение к трейду")) {
-                ImGui::Combo("Маршрут",&proxyMode,"Системный\0Только прокси\0Резерв при сбое\0По кругу (Round Robin)\0");
-                if (proxyMode) {
-                    ImGui::InputText("Прокси",proxyText,sizeof(proxyText));
-                    ImGui::TextWrapped("Через запятую. SOCKS5: host:port, HTTP: http://host:port. Без паролей.");
-                    if (proxyMode==2) ImGui::TextWrapped("Системный, затем прокси по очереди. Как только у маршрута заканчивается бюджет или возникает ошибка — переходим на следующий; освободившийся ранний маршрут снова приоритетен.");
-                    if (proxyMode==3) ImGui::TextWrapped("Системный маршрут и прокси по очереди, переключение после каждого успеха. Выжженный маршрут пропускается.");
-                }
-                if (pricing::routes(proxyMode,proxyText)) {
-                    if (ImGui::Button("Применить подключение")) {
-                        market.configure(proxyMode,proxyText);
-                        SaveSettings();
-                    }
-                } else ImGui::TextWrapped("Проверьте адрес и порт (1–65535)");
-                auto tick=GetTickCount64();
-                auto t=pricing::Budget::now();
-                for (size_t i=0;i<market.pool.size();++i) {
-                    const auto& h=market.health[i];
-                    const auto& route=market.pool[i];
-                    std::string info=h.checked?(h.success?"Доступен":"Ошибка"):"Не проверен";
-                    if (h.retryAt>tick) info="Повтор через "+std::to_string((h.retryAt-tick+999)/1000)+" с";
-                    else if (h.retryAt) info="Готов к повтору";
-                    if (market.task.valid() && !market.changed && market.cursor==i) info="Запрос";
-                    if (h.checked) info+=" · "+std::to_string(h.elapsed)+" мс";
-                    if (const auto* b=market.store.find(route)) {
-                        info+=" · "+std::to_string(b->used(t,300))+"/20 за 5 мин, "+std::to_string(b->used(t,21600))+"/450 за 6 ч";
-                        auto end=b->until(t);
-                        if (end>t) info+=" · пауза "+std::to_string((end-t)/60)+":"+std::to_string((end-t)%60);
-                    }
-                    ImGui::TextWrapped("%s%s: %s",i==market.cursor?"> ":"",route.empty()?"Системный":route.c_str(),info.c_str());
-                }
-                ImGui::TreePop();
-            }
-            if (market.base) ImGui::TextDisabled("База (мин нероковый Mageblood): %s div",formatAmount(*market.base).c_str());
-            else ImGui::TextDisabled("База (мин нероковый Mageblood): ...");
-            if (market.store.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
-            if (market.pool.empty()) ImGui::TextWrapped("Поиск выключен: проверьте настройки подключения");
-            else if (!market.error.empty()) ImGui::TextWrapped("%s. Повтор автоматически.",market.error.c_str());
-            ImGui::TextWrapped("... — очередь, Loading — запрос, 429 — пауза (мин:сек), ERR — ошибка, xxx — нет цены в Divine.");
-        }
         int toRoll=0, toKeep=0;
         for (auto& b:belts) {
             if (!b.readable || !b.eligible) continue;
@@ -1162,13 +1088,110 @@ public:
             if (result==Roll) ++toRoll;
             else if (result==Keep) ++toKeep;
         }
-        ImGui::TextDisabled("Mageblood в рюкзаке: %d",int(belts.size()));
+        ImGui::BeginDisabled(!idle);
+        if (ImGui::Button("Старт через 5 секунд")) requestStart(true);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Стоп (F9)")) stop("Остановлено");
+        if (!status.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s%s",phase==Idle?"Последнее действие: ":"",status.c_str());
+        }
+        {
+            std::string fundsText="Divine Orb: рюкзак "+std::to_string(funds[0].total)+" | вкладка "+std::to_string(funds[1].total)+" | потрачено "+std::to_string(spent);
+            ImGui::SameLine(ImGui::GetWindowContentRegionMax().x-ImGui::CalcTextSize(fundsText.c_str()).x+ImGui::GetScrollX());
+            ImGui::TextDisabled("%s",fundsText.c_str());
+        }
+        ImGui::Text("Mageblood в рюкзаке: %d",int(belts.size()));
         ImGui::SameLine();
         ImGui::TextColored(red,"Роллить: %d",toRoll);
         ImGui::SameLine();
         ImGui::TextColored(green,"Оставить: %d",toKeep);
+        if (market.base) {
+            std::string baseText="База (мин нероковый Mageblood): "+formatAmount(*market.base)+" div";
+            ImGui::SameLine(ImGui::GetWindowContentRegionMax().x-ImGui::CalcTextSize(baseText.c_str()).x+ImGui::GetScrollX());
+            ImGui::TextDisabled("%s",baseText.c_str());
+        }
+        if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
 
-        if (ImGui::CollapsingHeader("Исключить из результата",ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::BeginTabBar("##tabs")) {
+        if (ImGui::BeginTabItem("Ролл")) {
+            ImGui::Columns(2,"rollCols",false);
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::Combo("Источник",&mode,"Рюкзак\0Валютная вкладка\0Оба (сначала валютная вкладка)\0");
+            if (mode!=Bag && !stashHint.empty()) ImGui::TextWrapped("%s",stashHint.c_str());
+            ImGui::Combo("Скорость",&speed,"Медленно\0Нормально\0Быстро\0");
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::InputInt("Лимит (0 = без лимита)",&limit);
+            if (limit<0) limit=0;
+            ImGui::TextUnformatted("Клавиша запуска"); ImGui::SameLine();
+            int key=startKey;
+            if (PluginUi::HotkeyCapture("##startKey",&key,"Нажмите и выберите клавишу",false)) {
+                if (key==VK_F9 || key==VK_RBUTTON || key==VK_LBUTTON || (key>=VK_LSHIFT && key<=VK_RMENU))
+                    status="Эта клавиша зарезервирована. Выберите другую";
+                else { startKey=key; status.clear(); SaveSettings(); }
+            }
+            if (!limit) ImGui::Text("Без лимита. Доступно: %d Divine Orb",available());
+            if (phase==Idle) ImGui::TextDisabled("После старта закройте меню Fixer и оставьте рюкзак открытым.");
+            ImGui::NextColumn();
+            if (!omenWarn.empty()) ImGui::TextColored(red,"%s",omenWarn.c_str());
+            if (phase==Countdown) ImGui::Text("До запуска: %d с",int((deadline-(std::min)(deadline,uint64_t(GetTickCount64()))+999)/1000));
+            ImGui::TextWrapped("... — очередь, Loading — запрос, 429 — пауза (мин:сек), ERR — ошибка, xxx — нет цены в Divine.");
+            ImGui::Columns(1);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Настройки")) {
+
+            if (ImGui::Checkbox("Показывать цену",&showPrices)) SaveSettings();
+            if (showPrices) {
+                ImGui::TextWrapped("Div: слева жёлтым — от эффекта минус 3 п. п. (без дублей — любой), справа зелёным — точный процент, если нет лотов — выше.");
+                if (!market.leagues.empty() && ImGui::BeginCombo("Лига трейда",market.league.c_str())) {
+                    for (auto& league:market.leagues) if (ImGui::Selectable(league.c_str(),league==market.league)) {
+                        market.select(league);
+                        SaveSettings();
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::TreeNode("Подключение к трейду")) {
+                    ImGui::Combo("Маршрут",&proxyMode,"Системный\0Только прокси\0Резерв при сбое\0По кругу (Round Robin)\0");
+                    if (proxyMode) {
+                        ImGui::InputText("Прокси",proxyText,sizeof(proxyText));
+                        ImGui::TextWrapped("Через запятую. SOCKS5: host:port, HTTP: http://host:port. Без паролей.");
+                        if (proxyMode==2) ImGui::TextWrapped("Системный, затем прокси по очереди. Как только у маршрута заканчивается бюджет или возникает ошибка — переходим на следующий; освободившийся ранний маршрут снова приоритетен.");
+                        if (proxyMode==3) ImGui::TextWrapped("Системный маршрут и прокси по очереди, переключение после каждого успеха. Выжженный маршрут пропускается.");
+                    }
+                    if (pricing::routes(proxyMode,proxyText)) {
+                        if (ImGui::Button("Применить подключение")) {
+                            market.configure(proxyMode,proxyText);
+                            SaveSettings();
+                        }
+                    } else ImGui::TextWrapped("Проверьте адрес и порт (1–65535)");
+                    auto tick=GetTickCount64();
+                    auto t=pricing::Budget::now();
+                    for (size_t i=0;i<market.pool.size();++i) {
+                        const auto& h=market.health[i];
+                        const auto& route=market.pool[i];
+                        std::string info=h.checked?(h.success?"Доступен":"Ошибка"):"Не проверен";
+                        if (h.retryAt>tick) info="Повтор через "+std::to_string((h.retryAt-tick+999)/1000)+" с";
+                        else if (h.retryAt) info="Готов к повтору";
+                        if (market.task.valid() && !market.changed && market.cursor==i) info="Запрос";
+                        if (h.checked) info+=" · "+std::to_string(h.elapsed)+" мс";
+                        if (const auto* b=market.store.find(route)) {
+                            info+=" · "+std::to_string(b->used(t,300))+"/20 за 5 мин, "+std::to_string(b->used(t,21600))+"/450 за 6 ч";
+                            auto end=b->until(t);
+                            if (end>t) info+=" · пауза "+std::to_string((end-t)/60)+":"+std::to_string((end-t)%60);
+                        }
+                        ImGui::TextWrapped("%s%s: %s",i==market.cursor?"> ":"",route.empty()?"Системный":route.c_str(),info.c_str());
+                    }
+                    ImGui::TreePop();
+                }
+                if (market.store.writeFailed) ImGui::TextWrapped("Не удалось записать бюджет на диск");
+                if (market.pool.empty()) ImGui::TextWrapped("Поиск выключен: проверьте настройки подключения");
+                else if (!market.error.empty()) ImGui::TextWrapped("%s. Повтор автоматически.",market.error.c_str());
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Исключения")) {
             ImGui::BeginDisabled(!idle);
             ImGui::TextWrapped("Отмеченные Legacy — всегда. Для групп и сочетаний порог включительный: до 31% — роллить, с 32% — оставить.");
             for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
@@ -1264,12 +1287,9 @@ public:
                 saveJournal();
             }
             ImGui::EndDisabled();
+            ImGui::EndTabItem();
         }
-
-        ImGui::Separator();
-        std::string beltsHeader="Рюкзак · "+std::to_string(belts.size())+" Mageblood";
-        if (ImGui::CollapsingHeader(beltsHeader.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
-            if (!omenWarn.empty()) ImGui::TextColored(red,"%s",omenWarn.c_str());
+        if (ImGui::BeginTabItem("Рюкзак")) {
             ImGui::BeginDisabled(!idle);
             if (belts.empty()) ImGui::TextDisabled("Mageblood не найден в рюкзаке");
             else if (ImGui::BeginTable(showPrices?"pricedBelts":"beltsTable",showPrices?5:4,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
@@ -1330,11 +1350,9 @@ public:
                 ImGui::EndTable();
             }
             ImGui::EndDisabled();
+            ImGui::EndTabItem();
         }
-
-        if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
-
-        if (ImGui::CollapsingHeader("История продаж")) {
+        if (ImGui::BeginTabItem("История")) {
             ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Куки нужны при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → значения POESESSID и cf_clearance вносятся в отдельные поля (или скопируйте всю строку Cookie и нажмите «Из буфера» — она разложит по полям). Хранятся зашифрованными (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp и cfclearance.dp.");
             ImGui::SetNextItemWidth(320.0f);
             ImGui::InputText("POESESSID##session",essidInput,sizeof(essidInput),ImGuiInputTextFlags_Password);
@@ -1443,13 +1461,18 @@ public:
                 }
             }
             if (!syncStatus.empty()) ImGui::TextDisabled("%s",syncStatus.c_str());
+            ImGui::EndTabItem();
         }
-
-        if (ImGui::CollapsingHeader("Технические данные"))
+        if (ImGui::BeginTabItem("Система")) {
             for (auto& b:belts) ImGui::TextWrapped("%s",b.raw.c_str());
+            ImGui::TextDisabled("Сырые строки поясов для отладки; полный лог — %%APPDATA%%\\MagebloodReroller\\debug.log.");
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+        }
     }
 };
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.3","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.4","Nik","Automated rerolls with budget controls.")

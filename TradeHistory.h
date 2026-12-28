@@ -296,7 +296,7 @@ inline Result fetch(const std::string& essid,const std::string& cf,const std::st
             Apartment(){winrt::init_apartment();}
             ~Apartment(){winrt::clear_factory_cache();winrt::uninit_apartment();}
         } apartment;
-        Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.3 (+https://github.com/NikZip/MagebloodRoller)",
+        Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.4 (+https://github.com/NikZip/MagebloodRoller)",
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
         Handle server(WinHttpConnect(sess.get(),L"pathofexile2.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
         auto path=L"/api/trade/history/poe2/"+pricing::encode(league);
