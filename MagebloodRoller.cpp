@@ -565,6 +565,7 @@ class Roller final : public PluginSDK::Plugin {
     char comboSearch[64]={};
     std::array<int,4> saleFilterKey{-1,-1,-1,-1};
     int saleFilterSize=0;
+    bool saleFilterNoDup=false;
     int saleTab=0;
     bool saleJump=false;
     int shownConflicts=25, shownKeeps=25;
@@ -1324,6 +1325,7 @@ public:
                             saleFilterKey={-1,-1,-1,-1};
                             for (int k=0;k<rules.combinations[i].size;++k) saleFilterKey[k]=rules.combinations[i].ids[k];
                             saleFilterSize=rules.combinations[i].size;
+                            saleFilterNoDup=rules.combinations[i].noDup;
                             saleTab=0;
                             saleJump=true;
                         }
@@ -1485,7 +1487,7 @@ public:
             if (saleFilterSize>0) {
                 for (int i=0;i<int(rules.combinations.size());++i) {
                     const auto& combo=rules.combinations[i];
-                    if (combo.size!=saleFilterSize) continue;
+                    if (combo.size!=saleFilterSize || combo.noDup!=saleFilterNoDup) continue;
                     bool same=true;
                     for (int k=0;k<combo.size;++k) if (combo.ids[k]!=saleFilterKey[k]) { same=false; break; }
                     if (same) { filterRule=i; break; }
