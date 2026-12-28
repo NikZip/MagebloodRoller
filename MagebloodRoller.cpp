@@ -349,42 +349,20 @@ OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
     return red>=16?OmenState::Armed:OmenState::NotArmed;
 }
 
-bool dragMouse(HWND window,POINT from,POINT to) {
+bool rightClick(HWND window,POINT p) {
     if (!window || GetForegroundWindow()!=window) return false;
-    auto abs=[&](POINT p){ return POINT{absoluteAxis(p.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN)),
-                                          absoluteAxis(p.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN))}; };
-    auto a=abs(from), b=abs(to);
-    auto move=[&](POINT p){ auto e=mouseEvent(p.x,p.y,0); return SendInput(1,&e,sizeof(INPUT))==1; };
+    auto abs=[&](POINT q){ return POINT{absoluteAxis(q.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+                                        absoluteAxis(q.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN))}; };
+    auto a=abs(p);
+    auto move=[&](POINT q){ auto e=mouseEvent(q.x,q.y,0); return SendInput(1,&e,sizeof(INPUT))==1; };
     if (!move(a)) return false;
-    auto down=mouseEvent(a.x,a.y,MOUSEEVENTF_LEFTDOWN);
+    auto down=mouseEvent(a.x,a.y,MOUSEEVENTF_RIGHTDOWN);
     if (SendInput(1,&down,sizeof(INPUT))!=1) return false;
-    for (int i=1;i<=6;++i) {
-        POINT mid{a.x+(b.x-a.x)*i/6,a.y+(b.y-a.y)*i/6};
-        auto e=mouseEvent(mid.x,mid.y,0);
-        if (SendInput(1,&e,sizeof(INPUT))!=1) return false;
-        Sleep(16);
-    }
-    auto up=mouseEvent(b.x,b.y,MOUSEEVENTF_LEFTUP);
+    auto up=mouseEvent(a.x,a.y,MOUSEEVENTF_RIGHTUP);
     return SendInput(1,&up,sizeof(INPUT))==1;
 }
 
-bool emptyStashCell(const PluginSDK::InventorySnapshot& snap,POINT& out) {
-    if (!snap.Ready || !snap.Value.Grid.Valid || snap.Value.Grid.CellSize<1) return false;
-    const auto& grid=snap.Value.Grid;
-    for (int sy=0;sy<snap.Value.TotalBoxesY;++sy) {
-        for (int sx=0;sx<snap.Value.TotalBoxesX;++sx) {
-            bool occupied=false;
-            for (const auto& it:snap.Value.Items)
-                if (sx>=it.SlotX && sx<it.SlotX+it.Width && sy>=it.SlotY && sy<it.SlotY+it.Height) { occupied=true; break; }
-            if (!occupied) {
-                out=POINT{int(grid.GridScreenX+(sx+0.5f)*grid.CellSize),
-                          int(grid.GridScreenY+(sy+0.5f)*grid.CellSize)};
-                return true;
-            }
-        }
-    }
-    return false;
-}
+
 
 class Roller final : public PluginSDK::Plugin {
     enum Phase { Idle, Countdown, Starting, Select, ChooseOrb, HoldShift, AimBelt, Apply, Wait } phase=Idle;
@@ -777,20 +755,14 @@ class Roller final : public PluginSDK::Plugin {
                 continue;
             }
             if (state==OmenState::NotArmed) continue;
-            dbgLog("omen: armed, уношу в сток");
-            auto tabs=ctx()->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
-            int tab=-1;
-            for (const auto& t:tabs.Tabs) if (t.IsActive==1) tab=t.Index;
-            if (tab<0) { dbgLog("omen: сток не открыт"); return false; }
-            auto stash=ctx()->Inventory.ReadSnapshot(tab);
-            POINT dst;
-            if (!emptyStashCell(stash,dst)) { dbgLog("omen: нет пустой ячейки"); omenWarn="Сток полон — освободите место"; return false; }
+            dbgLog("omen: armed, кликаю ПКМ один раз");
             POINT src{pos.x+w/2,pos.y+h/2};
-            if (!dragMouse(window,src,dst)) { dbgLog("omen: drag не удался"); return false; }
+            if (!rightClick(window,src)) { dbgLog("omen: ПКМ не удался"); omenWarn="Omen armed — клик не прошёл, сними рамку вручную"; return false; }
             Sleep(300);
-            auto bag2=ctx()->Inventory.ReadSnapshot(1);
-            for (const auto& it:bag2.Value.Items)
-                if (it.Address==omen->Address) { dbgLog("omen: остался в рюкзаке"); omenWarn="Omen не ушёл из рюкзака"; return false; }
+            std::string trace2;
+            auto state2=omenArmed(window,pos,w,h,trace2);
+            dbgLog("omen: после ПКМ state="+std::to_string(int(state2))+" "+trace2);
+            if (state2==OmenState::Armed) { omenWarn="Omen всё ещё armed — кликни по нему ПКМ вручную"; return false; }
         }
         return true;
     }
@@ -799,7 +771,7 @@ class Roller final : public PluginSDK::Plugin {
         if (!ctx()->Game.IsInGame()) return stop("Войдите в игру");
         if (limit<0) return stop("Лимит не может быть отрицательным");
         omenWarn.clear();
-        if (!omenGuard(ctx()->Game.GetGameWindow())) return stop("Omen of the Blessed в рюкзаке — освободите сток или уберите вручную");
+        if (!omenGuard(ctx()->Game.GetGameWindow())) return stop("Omen of the Blessed armed — снимите красную рамку вручную (ПКМ)");
         phase=Countdown;
         deadline=GetTickCount64()+(fromButton?5000:0);
         status="Закройте меню и вернитесь в игру. F9 — отмена";
@@ -1477,4 +1449,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.9","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.0","Nik","Automated rerolls with budget controls.")
