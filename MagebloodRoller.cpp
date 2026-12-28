@@ -562,6 +562,10 @@ class Roller final : public PluginSDK::Plugin {
         return edited;
     }
     std::string comboHint;
+    char comboSearch[64]={};
+    std::array<int,4> saleFilterKey{-1,-1,-1,-1};
+    int saleFilterSize=0;
+    int saleTab=0;
     std::string storageError;
     std::string loadError="Правила ещё не загружены";
     std::filesystem::path dataFolder;
@@ -1194,7 +1198,15 @@ public:
         }
         if (ImGui::BeginTabItem("Исключения")) {
             ImGui::BeginDisabled(!idle);
-            ImGui::TextWrapped("Отмеченные Legacy — всегда. Для групп и сочетаний порог включительный: до 31% — роллить, с 32% — оставить.");
+            // единый прогон вердиктов: счётчики правил и панель продаж используют один результат
+            std::vector<const history::Sale*> salePtrs;
+            salePtrs.reserve(historySales.size());
+            for (const auto& sale:historySales) salePtrs.push_back(&sale);
+            std::ranges::sort(salePtrs,[](const history::Sale* a,const history::Sale* b){ return a->time>b->time; });
+            std::vector<sales::SaleVerdict> verdicts;
+            std::vector<int> conflictPerRule(int(rules.combinations.size()),0);
+            sales::saleVerdicts(rules,salePtrs.data(),salePtrs.size(),verdicts,conflictPerRule);
+            ImGui::SeparatorText("Всегда исключать");
             for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
                 auto entry=knownLegacy[i];
                 bool checked=rules.isExcluded(entry.id);
@@ -1206,35 +1218,8 @@ public:
                 }
             }
             ImGui::Spacing();
-            ImGui::SetNextItemWidth(235.0f);
-            ImGui::Combo("Сортировка исключений",&groupSort,"По порядку добавления\0Больше дублей сначала\0Без дублей сначала\0По комбинации (A–Z)\0");
-            ImGui::SetNextItemWidth(235.0f);
-            ImGui::Combo("Показать группы",&groupFilter,"Все группы\0Только с дублями\0Без дублей\0Ровно 1 дубль\0Ровно 2 дубля\0Ровно 3 дубля\0");
-            auto groups=ruleOrder(rules.groups,groupSort,groupFilter);
-            ImGui::Text("Исключённые группы (%d из %d)",int(groups.size()),int(rules.groups.size()));
-            if (groupFilter) ImGui::TextDisabled("Скрытые группы продолжают действовать");
-            ImGui::PushID("groups");
-            int removeGroup=-1;
-            for (int i:groups) {
-                auto& group=rules.groups[i];
-                ImGui::PushID(i);
-                if (ImGui::Button("Убрать")) removeGroup=i;
-                ImGui::SameLine();
-                if (threshold(group.through)) saveJournal();
-                ImGui::SameLine();
-                constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
-                ImGui::TextWrapped("%s · %s",describeValues(group.ids.data(),4-group.duplicates).c_str(),counts[group.duplicates]);
-                ImGui::PopID();
-            }
-            ImGui::PopID();
-            if (removeGroup>=0) {
-                rules.groups.erase(rules.groups.begin()+removeGroup);
-                saveJournal();
-            }
-            ImGui::TextUnformatted("Ручные сочетания с учётом повторов");
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%d)",int(rules.combinations.size()));
-            ImGui::SameLine();
+            ImGui::SeparatorText("Правила");
+            ImGui::TextDisabled("Ручные сочетания с учётом повторов (%d)",int(rules.combinations.size()));
             if (ImGui::Button("+ Исключить сочетание")) {
                 comboPick={0,0,0,0}; comboThrough=50; comboHint.clear(); comboOpen=true;
             }
@@ -1270,21 +1255,85 @@ public:
                 if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
                 ImGui::PopID();
             }
-            if (rules.combinations.empty()) ImGui::TextDisabled("Пока нет");
-            int removeCombo=-1;
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::InputText("Поиск правил##comboSearch",comboSearch,sizeof(comboSearch));
+            std::vector<int> comboOrder;
+            {
+                std::string query=history::lower(comboSearch);
+                std::vector<std::string> tokens;
+                { std::string token; std::istringstream ss(query); while (ss>>token) tokens.push_back(token); }
+                for (int i:ruleOrder(rules.combinations,groupSort,0)) {
+                    if (tokens.empty()) { comboOrder.push_back(i); continue; }
+                    std::string name=history::lower(describeCombo(rules.combinations[i]));
+                    bool all=true;
+                    for (const auto& t:tokens) if (name.find(t)==std::string::npos) { all=false; break; }
+                    if (all) comboOrder.push_back(i);
+                }
+            }
             ImGui::PushID("comboList");
-            for (int i:ruleOrder(rules.combinations,groupSort,0)) {
+            ImGui::BeginChild("comboListScroll",ImVec2(0,190.0f),ImGuiChildFlags_Borders);
+            int removeCombo=-1;
+            ImGuiListClipper clipper;
+            clipper.Begin(int(comboOrder.size()));
+            while (clipper.Step()) {
+                for (int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
+                    int i=comboOrder[row];
+                    ImGui::PushID(i);
+                    if (ImGui::Button("Убрать")) removeCombo=i;
+                    ImGui::SameLine();
+                    if (threshold(rules.combinations[i].through)) saveJournal();
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(describeCombo(rules.combinations[i]).c_str());
+                    ImGui::SameLine();
+                    ImGui::TextColored(green,"покрывает %d",sales::comboGroupCount(rules,rules.combinations[i]));
+                    ImGui::SameLine();
+                    if (conflictPerRule[i]>0) {
+                        std::string label="зароллит продажи: "+std::to_string(conflictPerRule[i])+"##sales";
+                        ImGui::PushStyleColor(ImGuiCol_Text,red);
+                        if (ImGui::SmallButton(label.c_str())) {
+                            saleFilterKey={-1,-1,-1,-1};
+                            for (int k=0;k<rules.combinations[i].size;++k) saleFilterKey[k]=rules.combinations[i].ids[k];
+                            saleFilterSize=rules.combinations[i].size;
+                            saleTab=0;
+                        }
+                        ImGui::PopStyleColor();
+                    } else {
+                        ImGui::TextDisabled("продаж не задевает");
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopID();
+            if (comboOrder.empty()) ImGui::TextDisabled(comboSearch[0]?"По запросу правил нет":"Правил нет");
+            if (removeCombo>=0) {
+                rules.combinations.erase(rules.combinations.begin()+removeCombo);
+                saveJournal();
+            }
+            ImGui::Spacing();
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::Combo("Сортировка исключений",&groupSort,"По порядку добавления\0Больше дублей сначала\0Без дублей сначала\0По комбинации (A–Z)\0");
+            ImGui::SetNextItemWidth(235.0f);
+            ImGui::Combo("Показать группы",&groupFilter,"Все группы\0Только с дублями\0Без дублей\0Ровно 1 дубль\0Ровно 2 дубля\0Ровно 3 дубля\0");
+            auto groups=ruleOrder(rules.groups,groupSort,groupFilter);
+            ImGui::Text("Исключённые группы (%d из %d)",int(groups.size()),int(rules.groups.size()));
+            if (groupFilter) ImGui::TextDisabled("Скрытые группы продолжают действовать");
+            ImGui::PushID("groups");
+            int removeGroup=-1;
+            for (int i:groups) {
+                auto& group=rules.groups[i];
                 ImGui::PushID(i);
-                if (ImGui::Button("Убрать")) removeCombo=i;
+                if (ImGui::Button("Убрать")) removeGroup=i;
                 ImGui::SameLine();
-                if (threshold(rules.combinations[i].through)) saveJournal();
+                if (threshold(group.through)) saveJournal();
                 ImGui::SameLine();
-                ImGui::TextUnformatted(describeCombo(rules.combinations[i]).c_str());
+                constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
+                ImGui::TextWrapped("%s · %s",describeValues(group.ids.data(),4-group.duplicates).c_str(),counts[group.duplicates]);
                 ImGui::PopID();
             }
             ImGui::PopID();
-            if (removeCombo>=0) {
-                rules.combinations.erase(rules.combinations.begin()+removeCombo);
+            if (removeGroup>=0) {
+                rules.groups.erase(rules.groups.begin()+removeGroup);
                 saveJournal();
             }
             ImGui::EndDisabled();
