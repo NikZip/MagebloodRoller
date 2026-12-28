@@ -544,9 +544,8 @@ class Roller final : public PluginSDK::Plugin {
     }
 
     int groupSort=0,groupFilter=0;
-    bool comboOpen=false;
-    std::array<int,4> comboPick{};
-    int comboThrough=50;
+    bool comboPicked[16]={};
+    int comboThrough=30;
     bool threshold(int& value) {
         ImGui::SetNextItemWidth(100.0f);
         std::string label=value==50?"Все %":"До "+std::to_string(value)+"%";
@@ -1220,41 +1219,45 @@ public:
             ImGui::Spacing();
             ImGui::SeparatorText("Правила");
             ImGui::TextDisabled("Ручные сочетания с учётом повторов (%d)",int(rules.combinations.size()));
-            if (ImGui::Button("+ Исключить сочетание")) {
-                comboPick={0,0,0,0}; comboThrough=50; comboHint.clear(); comboOpen=true;
+            ImGui::PushID("comboEditor");
+            ImGui::TextUnformatted("Новое правило, содержит:");
+            int pickedCount=0;
+            for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) if (comboPicked[knownLegacy[j].id]) ++pickedCount;
+            for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) {
+                int id=knownLegacy[j].id;
+                if (j && j%7!=0) ImGui::SameLine();
+                bool on=comboPicked[id];
+                bool disable=pickedCount>=4 && !on;
+                if (disable) ImGui::BeginDisabled(true);
+                if (on) ImGui::PushStyleColor(ImGuiCol_Text,green);
+                std::string label(knownLegacy[j].name);
+                ImGui::Checkbox(label.c_str(),&comboPicked[id]);
+                if (on) ImGui::PopStyleColor();
+                if (disable) ImGui::EndDisabled();
             }
-            if (comboOpen) {
-                ImGui::PushID("comboEditor");
-                for (int slot=0;slot<4;++slot) {
-                    ImGui::PushID(slot);
-                    ImGui::SetNextItemWidth(120.0f);
-                    int pick=comboPick[slot];
-                    std::string preview=pick?std::string(knownLegacy[pick-1].name):"Любой";
-                    if (ImGui::BeginCombo("##pick",preview.c_str())) {
-                        if (ImGui::Selectable("Любой",pick==0)) comboPick[slot]=0;
-                        for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) {
-                            std::string name(knownLegacy[j].name);
-                            if (ImGui::Selectable(name.c_str(),pick==j+1)) comboPick[slot]=j+1;
-                        }
-                        ImGui::EndCombo();
-                    }
-                    ImGui::PopID();
-                    if (slot<3) ImGui::SameLine();
-                }
-                threshold(comboThrough);
-                ImGui::SameLine();
-                if (ImGui::Button("Исключить")) {
-                    std::vector<int> ids;
-                    for (int pick:comboPick) if (pick) ids.push_back(knownLegacy[pick-1].id);
-                    if (ids.size()<2) comboHint="Выберите минимум два Legacy";
-                    else if (!rules.addCombination(ids,comboThrough)) comboHint="Такое сочетание уже добавлено";
-                    else { comboOpen=false; comboHint.clear(); saveJournal(); }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Отмена")) { comboOpen=false; comboHint.clear(); }
-                if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
-                ImGui::PopID();
+            ImGui::TextUnformatted("Роллить до:");
+            ImGui::SameLine();
+            ImGui::PushID("comboThrough");
+            threshold(comboThrough);
+            ImGui::PopID();
+            ImGui::SameLine();
+            std::vector<int> pickedIds;
+            for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) if (comboPicked[knownLegacy[j].id]) pickedIds.push_back(knownLegacy[j].id);
+            std::sort(pickedIds.begin(),pickedIds.end());
+            roller::Combo pickedCombo;
+            pickedCombo.size=int(pickedIds.size());
+            for (int i=0;i<pickedCombo.size;++i) pickedCombo.ids[i]=pickedIds[i];
+            pickedCombo.through=comboThrough;
+            if (pickedIds.empty()) ImGui::TextDisabled("выберите Legacy");
+            else ImGui::TextColored(green,"покрывает %d групп",sales::comboGroupCount(rules,pickedCombo));
+            ImGui::SameLine();
+            if (ImGui::Button("Добавить правило")) {
+                if (pickedIds.size()<2 || pickedIds.size()>4) comboHint="Выберите минимум два Legacy";
+                else if (!rules.addCombination(pickedIds,comboThrough)) comboHint="Такое сочетание уже добавлено";
+                else { for (auto& b:comboPicked) b=false; comboHint.clear(); saveJournal(); }
             }
+            if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
+            ImGui::PopID();
             ImGui::SetNextItemWidth(235.0f);
             ImGui::InputText("Поиск правил##comboSearch",comboSearch,sizeof(comboSearch));
             std::vector<int> comboOrder;
