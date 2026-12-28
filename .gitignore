@@ -1,6 +1,7 @@
 /sdk/
 /tools/
 /tmp/
+/docs/superpowers/
 /tools.py
 *.dll
 *.zip
