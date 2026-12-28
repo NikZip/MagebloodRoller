@@ -288,7 +288,7 @@ struct Result {
     uint64_t retryAfter=0;
 };
 
-inline Result fetch(const std::string& cookie,const std::string& league) {
+inline Result fetch(const std::string& essid,const std::string& cf,const std::string& league) {
     Result result;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     try {
@@ -296,11 +296,13 @@ inline Result fetch(const std::string& cookie,const std::string& league) {
             Apartment(){winrt::init_apartment();}
             ~Apartment(){winrt::clear_factory_cache();winrt::uninit_apartment();}
         } apartment;
-        Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.6.3 (+https://github.com/NikZip/MagebloodRoller)",
+        Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.3 (+https://github.com/NikZip/MagebloodRoller)",
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
         Handle server(WinHttpConnect(sess.get(),L"pathofexile2.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
         auto path=L"/api/trade/history/poe2/"+pricing::encode(league);
         Handle req(WinHttpOpenRequest(server.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
+        auto cookie=std::string("POESESSID=")+essid;
+        if (!cf.empty()) cookie+="; cf_clearance="+cf;
         auto headers=winrt::to_hstring(L"Accept: application/json\r\nCookie: ")+winrt::to_hstring(cookie)+L"\r\n";
         if (!sess || !server || !req ||
             !WinHttpSetTimeouts(req.get(),5000,8000,10000,15000) ||

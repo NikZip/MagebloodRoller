@@ -204,7 +204,7 @@ std::string currencyName(int index) {
     }
 }
 
-bool parseCookiePair(const std::wstring& text,std::string& out) {
+bool parseCookiePair(const std::wstring& text,std::string& poe,std::string& cf) {
     std::wstring low(text);
     for (auto& c:low) c=wchar_t(towlower(c));
     auto extract=[&](std::wstring_view key)->std::string {
@@ -220,17 +220,16 @@ bool parseCookiePair(const std::wstring& text,std::string& out) {
         }
         return value;
     };
-    auto poe=extract(L"poessid="), cf=extract(L"cf_clearance=");
-    if (poe.empty()||cf.empty()) return false;
-    out="POESESSID="+poe+"; cf_clearance="+cf;
-    return true;
+    poe=extract(L"poessid=");
+    cf=extract(L"cf_clearance=");
+    return !poe.empty()||!cf.empty();
 }
-bool readClipboardCookie(std::string& out) {
+bool readClipboardCookie(std::string& poe,std::string& cf) {
     if (!OpenClipboard(nullptr)) return false;
     bool ok=false;
     if (auto data=GetClipboardData(CF_UNICODETEXT)) {
         if (auto* text=static_cast<const wchar_t*>(GlobalLock(data))) {
-            ok=parseCookiePair(text,out);
+            ok=parseCookiePair(text,poe,cf);
             GlobalUnlock(data);
         }
     }
@@ -442,9 +441,10 @@ class Roller final : public PluginSDK::Plugin {
     int stashId=-1;
     std::string stashHint;
 
-    std::string sessionCookie, sessionStatus;
+    std::string sessionEssid, sessionCf, sessionStatus;
     std::string omenWarn;
-    char sessionInput[4200]{};
+    char essidInput[256]{};
+    char cfInput[1600]{};
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
     std::map<std::string,double> historyPrices;
@@ -510,7 +510,7 @@ class Roller final : public PluginSDK::Plugin {
             if (historyTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
             auto result=historyTask.get();
             if (result.unauthorized) {
-                historyStatus="Cookie отклонён (401): сессия истекла. Введите заново с pathofexile2.com (POESESSID + cf_clearance)";
+                historyStatus="Cookie отклонён (401): сессия истекла. Введите заново с pathofexile2.com (POESESSID и cf_clearance отдельно)";
                 historyNext=now+1800000;
                 dbgLog("HTTP 401: сессия не принята");
             } else if (result.rate) {
@@ -535,10 +535,10 @@ class Roller final : public PluginSDK::Plugin {
             }
         }
         if (historyTask.valid() || now<historyNext) return;
-        if (sessionCookie.empty()) { historyStatus="Cookie-сессия не задана"; return; }
+        if (sessionEssid.empty()) { historyStatus="Cookie-сессия не задана"; return; }
         auto league=historyLeague();
         if (league.empty()) { historyStatus="Лига истории не выбрана"; historyNext=now+60000; return; }
-        try { historyTask=std::async(std::launch::async,history::fetch,sessionCookie,league); }
+        try { historyTask=std::async(std::launch::async,history::fetch,sessionEssid,sessionCf,league); }
         catch (...) { historyStatus="Не удалось запустить загрузку истории"; historyNext=now+60000; }
     }
 
@@ -976,8 +976,8 @@ public:
         dbg.open(dir/L"debug.log",std::ios::trunc);
         dbgLog("enable: старт");
         try {
-            try { sessionCookie=session::load(dir); } catch (...) { sessionCookie.clear(); }
-            sessionStatus=sessionCookie.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
+            try { session::loadPair(dir,sessionEssid,sessionCf); } catch (...) { sessionEssid.clear(); sessionCf.clear(); }
+            sessionStatus=sessionEssid.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
             wchar_t histLeague[256]{};
             GetPrivateProfileStringW(L"Roller",L"HistoryLeague",L"League",histLeague,256,file.c_str());
             strncpy_s(historyLeagueText,winrt::to_string(histLeague).c_str(),_TRUNCATE);
@@ -1335,40 +1335,48 @@ public:
         if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
 
         if (ImGui::CollapsingHeader("История продаж")) {
-            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Кука нужна при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → скопируйте значения POESESSID и cf_clearance (можно скопировать всю строку Cookie как есть) и нажмите «Из буфера», либо вставьте вручную. Хранится зашифрованным (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp.");
+            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Куки нужны при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → значения POESESSID и cf_clearance вносятся в отдельные поля (или скопируйте всю строку Cookie и нажмите «Из буфера» — она разложит по полям). Хранятся зашифрованными (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp и cfclearance.dp.");
             ImGui::SetNextItemWidth(320.0f);
-            ImGui::InputText("Cookie сессии##session",sessionInput,sizeof(sessionInput),ImGuiInputTextFlags_Password);
+            ImGui::InputText("POESESSID##session",essidInput,sizeof(essidInput),ImGuiInputTextFlags_Password);
+            ImGui::SetNextItemWidth(320.0f);
+            ImGui::InputText("cf_clearance##session",cfInput,sizeof(cfInput),ImGuiInputTextFlags_Password);
             if (ImGui::Button("Открыть сайт##cookie"))
                 ShellExecuteW(nullptr,L"open",L"https://pathofexile2.com/trade/history",nullptr,nullptr,SW_SHOWNORMAL);
             ImGui::SameLine();
             if (ImGui::Button("Из буфера##cookie")) {
-                std::string parsed;
-                if (readClipboardCookie(parsed)) {
-                    memcpy(sessionInput,parsed.c_str(),parsed.size()+1);
+                std::string poe,cf;
+                if (readClipboardCookie(poe,cf)) {
+                    memcpy(essidInput,poe.c_str(),poe.size()+1);
+                    memcpy(cfInput,cf.c_str(),cf.size()+1);
                     sessionStatus="Куки взяты из буфера — нажмите «Сохранить сессию»";
                 } else {
-                    sessionStatus="В буфере нет пары POESESSID/cf_clearance — скопируйте их с pathofexile2.com";
+                    sessionStatus="В буфере нет POESESSID/cf_clearance — скопируйте их с pathofexile2.com";
                 }
             }
             if (ImGui::Button("Сохранить сессию")) {
-                if (!session::validCookie(sessionInput)) {
-                    sessionStatus="Некорректная кука: 16–4096 печатных символов";
+                if (!session::validCookie(essidInput)) {
+                    sessionStatus="Некорректный POESESSID: 16–4096 печатных символов";
+                } else if (cfInput[0] && !session::validCookie(cfInput)) {
+                    sessionStatus="Некорректный cf_clearance: 16–4096 печатных символов";
                 } else {
                     try {
-                        session::save(dataFolder,sessionInput);
-                        sessionCookie=sessionInput;
+                        session::savePair(dataFolder,essidInput,cfInput);
+                        sessionEssid=essidInput;
+                        sessionCf=cfInput;
                         sessionStatus="Cookie-сессия сохранена";
                     } catch (...) { sessionStatus="Не удалось сохранить сессию (DPAPI)"; }
                 }
-                SecureZeroMemory(sessionInput,sizeof(sessionInput));
+                SecureZeroMemory(essidInput,sizeof(essidInput));
+                SecureZeroMemory(cfInput,sizeof(cfInput));
             }
-            if (!sessionCookie.empty()) {
+            if (!sessionEssid.empty()) {
                 ImGui::SameLine();
                 ImGui::TextColored(green,"Сохранена");
                 ImGui::SameLine();
                 if (ImGui::Button("Отключить")) {
                     session::remove(dataFolder);
-                    sessionCookie.clear();
+                    sessionEssid.clear();
+                    sessionCf.clear();
                     sessionStatus="Cookie-сессия отключена";
                 }
             }
@@ -1444,4 +1452,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.2","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.3","Nik","Automated rerolls with budget controls.")
