@@ -1496,4 +1496,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.4","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.5","Nik","Automated rerolls with budget controls.")
