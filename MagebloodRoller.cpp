@@ -317,9 +317,9 @@ OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
     HGDIOBJ old=SelectObject(mem,bmp);
     int red=0,black=0,total=0;
     int capX=origin.x+pos.x, capY=origin.y+pos.y;
-    if (!BitBlt(mem,0,0,w,h,screen,capX,capY,SRCCOPY)) {
-        trace+=" fail=bitblt at "+std::to_string(capX)+","+std::to_string(capY);
-    } else {
+    auto scan=[&](int& r,int& k,int& t)->int{
+        r=k=t=0;
+        if (!BitBlt(mem,0,0,w,h,screen,capX,capY,SRCCOPY)) return -1;
         BITMAPINFO info{};
         info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth=w;
@@ -327,18 +327,32 @@ OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
         info.bmiHeader.biPlanes=1;
         info.bmiHeader.biBitCount=32;
         std::vector<BYTE> bits(size_t(w)*h*4,0);
-        if (!GetDIBits(mem,bmp,0,h,bits.data(),&info,DIB_RGB_COLORS)) {
-            trace+=" fail=dibits";
-        } else {
-            for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
-                if (x>4 && x<w-5 && y>4 && y<h-5) continue;
-                auto px=&bits[(size_t(y)*w+x)*4];
-                int b=px[0],g=px[1],r=px[2];
-                ++total;
-                if (r==0 && g==0 && b==0) ++black;
-                else if (r>=150 && g<=80 && b<=80) ++red;
+        if (!GetDIBits(mem,bmp,0,h,bits.data(),&info,DIB_RGB_COLORS)) return -2;
+        for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
+            if (x>4 && x<w-5 && y>4 && y<h-5) continue;
+            auto px=&bits[(size_t(y)*w+x)*4];
+            int b=px[0],g=px[1],rr=px[2];
+            ++t;
+            if (rr==0 && g==0 && b==0) ++k;
+            else if (rr>=150 && g<=80 && b<=80) ++r;
+        }
+        return t;
+    };
+    int rc=scan(red,black,total);
+    if (rc==-1) {
+        trace+=" fail=bitblt at "+std::to_string(capX)+","+std::to_string(capY);
+    } else if (rc==-2) {
+        trace+=" fail=dibits";
+    } else {
+        trace+=" red1="+std::to_string(red)+" black1="+std::to_string(black)+" total1="+std::to_string(total);
+        if (red<16) {
+            Sleep(250);
+            int r2=0,b2=0,t2=0;
+            int rc2=scan(r2,b2,t2);
+            if (rc2>0) {
+                trace+=" red2="+std::to_string(r2)+" black2="+std::to_string(b2);
+                if (r2>red) { red=r2; black=b2; total=t2; }
             }
-            trace+=" red="+std::to_string(red)+" black="+std::to_string(black)+" total="+std::to_string(total);
         }
     }
     SelectObject(mem,old);
@@ -1449,4 +1463,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.0","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.1","Nik","Automated rerolls with budget controls.")
