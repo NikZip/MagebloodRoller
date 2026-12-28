@@ -553,7 +553,7 @@ class Roller final : public PluginSDK::Plugin {
         if (ImGui::BeginCombo("##through",label.c_str())) {
             for (int n=50;n>=25;--n) {
                 auto name=n==50?std::string("Все %"):"До "+std::to_string(n)+"%";
-                if (ImGui::Selectable(name.c_str(),value==n)) {value=n;edited=true;}
+                if (ImGui::Selectable(name.c_str(),value==n) && value!=n) {value=n;edited=true;}
                 if (value==n) ImGui::SetItemDefaultFocus();
             }
             ImGui::EndCombo();
@@ -565,6 +565,7 @@ class Roller final : public PluginSDK::Plugin {
     std::array<int,4> saleFilterKey{-1,-1,-1,-1};
     int saleFilterSize=0;
     int saleTab=0;
+    bool saleJump=false;
     int shownConflicts=25, shownKeeps=25;
     std::vector<roller::Group> groupSel;
     char groupSearch[64]={};
@@ -1208,8 +1209,14 @@ public:
             for (const auto& sale:historySales) salePtrs.push_back(&sale);
             std::ranges::sort(salePtrs,[](const history::Sale* a,const history::Sale* b){ return a->time>b->time; });
             std::vector<sales::SaleVerdict> verdicts;
-            std::vector<int> conflictPerRule(int(rules.combinations.size()),0);
-            sales::saleVerdicts(rules,salePtrs.data(),salePtrs.size(),verdicts,conflictPerRule);
+            std::vector<int> conflictPerRule;
+            // индексы правил в вердиктах обязаны соответствовать текущему rules.combinations:
+            // любое изменение состава правил пересчитываем сразу, иначе ниже читаем чужие индексы
+            auto recomputeVerdicts=[&](){
+                conflictPerRule.assign(int(rules.combinations.size()),0);
+                sales::saleVerdicts(rules,salePtrs.data(),salePtrs.size(),verdicts,conflictPerRule);
+            };
+            recomputeVerdicts();
             ImGui::SeparatorText("Всегда исключать");
             for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
                 auto entry=knownLegacy[i];
@@ -1219,6 +1226,7 @@ public:
                 if (ImGui::Checkbox(label.c_str(),&checked)) {
                     rules.toggle(entry.id);
                     saveJournal();
+                    recomputeVerdicts();
                 }
             }
             ImGui::Spacing();
@@ -1259,7 +1267,7 @@ public:
             if (ImGui::Button("Добавить правило")) {
                 if (pickedIds.size()<2 || pickedIds.size()>4) comboHint="Выберите минимум два Legacy";
                 else if (!rules.addCombination(pickedIds,comboThrough)) comboHint="Такое сочетание уже добавлено";
-                else { for (auto& b:comboPicked) b=false; comboHint.clear(); saveJournal(); }
+                else { for (auto& b:comboPicked) b=false; comboHint.clear(); saveJournal(); recomputeVerdicts(); }
             }
             if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
             ImGui::PopID();
@@ -1303,6 +1311,7 @@ public:
                             for (int k=0;k<rules.combinations[i].size;++k) saleFilterKey[k]=rules.combinations[i].ids[k];
                             saleFilterSize=rules.combinations[i].size;
                             saleTab=0;
+                            saleJump=true;
                         }
                         ImGui::PopStyleColor();
                     } else {
@@ -1317,6 +1326,7 @@ public:
             if (removeCombo>=0) {
                 rules.combinations.erase(rules.combinations.begin()+removeCombo);
                 saveJournal();
+                recomputeVerdicts();
             }
             ImGui::Spacing();
             ImGui::SetNextItemWidth(180.0f);
@@ -1341,6 +1351,7 @@ public:
                             if (gr.ids==sel.ids && gr.duplicates==sel.duplicates) { gr.through=bulkThrough; break; }
                     groupSel.clear();
                     saveJournal();
+                    recomputeVerdicts();
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Убрать выбранные")) {
@@ -1401,7 +1412,14 @@ public:
                             for (const auto& sel:groupSel) if (g.ids==sel.ids && g.duplicates==sel.duplicates) { found=true; break; }
                             if (!found) groupSel.push_back(roller::Group{g.ids,g.duplicates});
                         }
-                    } else groupSel.clear();
+                    } else {
+                        // снимаем только видимые: скрытые фильтром выделения сохраняют
+                        for (int i:order) {
+                            const auto& g=rules.groups[i];
+                            for (auto it=groupSel.begin();it!=groupSel.end();)
+                                if (it->ids==g.ids && it->duplicates==g.duplicates) it=groupSel.erase(it); else ++it;
+                        }
+                    }
                 }
                 ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted("№");
                 ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted("Состав");
@@ -1411,6 +1429,7 @@ public:
                 constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
                 for (int i:order) {
                     auto& group=rules.groups[i];
+                    ImGui::PushID(i);
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     bool sel=false;
@@ -1429,11 +1448,10 @@ public:
                     ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(describeValues(group.ids.data(),4-group.duplicates).c_str());
                     ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(counts[group.duplicates]);
                     ImGui::TableSetColumnIndex(4);
-                    ImGui::PushID(i);
                     if (threshold(group.through)) saveJournal();
-                    ImGui::PopID();
                     ImGui::TableSetColumnIndex(5);
                     if (ImGui::SmallButton("X##del")) toRemove.push_back(i);
+                    ImGui::PopID();
                 }
                 ImGui::EndTable();
             }
@@ -1447,7 +1465,9 @@ public:
                 std::sort(toRemove.begin(),toRemove.end());
                 for (auto it=toRemove.rbegin();it!=toRemove.rend();++it) rules.groups.erase(rules.groups.begin()+*it);
                 saveJournal();
+                recomputeVerdicts();
             }
+            if (saleJump) { saleJump=false; ImGui::SetScrollHereY(0.0f); }
             ImGui::SeparatorText("Продажи");
             int filterRule=-1;
             if (saleFilterSize>0) {
@@ -1473,12 +1493,14 @@ public:
             std::ranges::sort(conflictIdx,[&](int a,int b){ return salePtrs[a]->effect<salePtrs[b]->effect; });
             std::ranges::sort(keepIdx,[&](int a,int b){ return salePtrs[a]->time>salePtrs[b]->time; });
             ImGui::PushID("saleTabs");
+            // Selectable с шириной 0 растягивает хитбокс на всю строку и SameLine() после него не поддерживается
+            const float tabWidth=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*0.5f;
             ImGui::PushStyleColor(ImGuiCol_Text,red);
-            if (ImGui::Selectable(("Зароллит: "+std::to_string(int(conflictIdx.size()))+"##salec").c_str(),saleTab==0)) saleTab=0;
+            if (ImGui::Selectable(("Зароллит: "+std::to_string(int(conflictIdx.size()))+"##salec").c_str(),saleTab==0,0,ImVec2(tabWidth,0.0f))) saleTab=0;
             ImGui::PopStyleColor();
             ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Text,green);
-            if (ImGui::Selectable(("Оставит: "+std::to_string(int(keepIdx.size()))+"##salek").c_str(),saleTab==1)) saleTab=1;
+            if (ImGui::Selectable(("Оставит: "+std::to_string(int(keepIdx.size()))+"##salek").c_str(),saleTab==1,0,ImVec2(tabWidth,0.0f))) saleTab=1;
             ImGui::PopStyleColor();
             ImGui::PopID();
             if (saleFilterSize>0 && filterRule>=0) {
@@ -1502,26 +1524,28 @@ public:
                 ImGui::TextDisabled("%s · %s %s — %s%s · эффект %d%% · %d чар. · %s",when.c_str(),formatAmount(sale->amount).c_str(),sale->currency.c_str(),comp.c_str(),dupText.c_str(),sale->effect,sale->charms,sale->league.c_str());
                 if (v.state==sales::SaleState::Conflict) {
                     ImGui::PushStyleColor(ImGuiCol_Text,red);
-                    if (v.rule>=0) ImGui::TextUnformatted(("Зароллит: правило — роллить до "+std::to_string(v.through)+"%, этот пояс ("+std::to_string(sale->effect)+"%) уже купили").c_str());
-                    else if (v.groupRule>=0) ImGui::TextUnformatted(("Зароллит: точное правило группы — порог "+std::to_string(v.through)+"% (измените в таблице групп выше)").c_str());
-                    else ImGui::TextUnformatted("Зароллит: пояс содержит всегда исключаемый Legacy");
+                    const int ruleIdx=(v.rule>=0&&v.rule<int(rules.combinations.size()))?v.rule:-1;
+                    const int groupIdx=(v.groupRule>=0&&v.groupRule<int(rules.groups.size()))?v.groupRule:-1;
+                    if (ruleIdx>=0) ImGui::TextUnformatted(("Зароллит: «"+describeCombo(rules.combinations[ruleIdx])+"» до "+std::to_string(v.through)+"% — пояс продан на "+std::to_string(sale->effect)+"%").c_str());
+                    else if (groupIdx>=0) ImGui::TextUnformatted(("Зароллит: группа «"+comp+"» с порогом "+std::to_string(v.groupThrough)+"% — пояс продан на "+std::to_string(sale->effect)+"%").c_str());
+                    else ImGui::TextUnformatted("Зароллит: в составе есть всегда исключаемый Legacy");
                     ImGui::PopStyleColor();
-                    if (v.rule>=0) {
+                    if (ruleIdx>=0) {
                         if (sale->effect>25) {
                             if (ImGui::SmallButton(("Роллить только до "+std::to_string(sale->effect-1)+"%##fix").c_str())) {
-                                if (sales::lowerCombosForSale(rules,*sale)) saveJournal();
+                                if (sales::lowerCombosForSale(rules,*sale)) { saveJournal(); recomputeVerdicts(); }
                             }
                         } else {
                             ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.6f,0.13f,0.13f,1.0f));
                             if (ImGui::SmallButton("Удалить правила состава##fix")) {
-                                if (sales::dropCombosForSale(rules,*sale)) saveJournal();
+                                if (sales::dropCombosForSale(rules,*sale)) { saveJournal(); recomputeVerdicts(); }
                             }
                             ImGui::PopStyleColor();
                         }
                     }
                 } else if (v.state==sales::SaleState::Protected) {
                     ImGui::PushStyleColor(ImGuiCol_Text,green);
-                    ImGui::TextUnformatted(("Оставит: порог правила "+std::to_string(v.through)+"%, этот пояс был "+std::to_string(sale->effect)+"%").c_str());
+                    ImGui::TextUnformatted(("Оставит: порог "+std::to_string(v.through)+"% — этот пояс был на "+std::to_string(sale->effect)+"%").c_str());
                     ImGui::PopStyleColor();
                 } else {
                     ImGui::TextDisabled("Оставит: правил для такого состава нет");
@@ -1534,13 +1558,12 @@ public:
                 }
             }
             if (idx.empty()) {
-                if (historySales.empty()) ImGui::TextDisabled("Продаж ещё нет — загрузите историю во вкладке «История»");
+                bool anyValid=false; for (const auto& vv:verdicts) if (vv.valid) { anyValid=true; break; }
+                if (historySales.empty()) ImGui::TextUnformatted("Продаж ещё нет — загрузите историю во вкладке «История»");
+                else if (!anyValid) ImGui::TextUnformatted("Ни одной продажи с полным составом Legacy (25-50%)");
                 else if (filterRule>=0) { ImGui::TextDisabled("Фильтр ничего не дал"); if (ImGui::SmallButton("Сбросить##emptyfilter")) { saleFilterKey={-1,-1,-1,-1}; saleFilterSize=0; } }
-                else if (saleTab==0) ImGui::TextDisabled("Нет конфликтов");
-                else {
-                    bool anyValid=false; for (const auto& vv:verdicts) if (vv.valid) { anyValid=true; break; }
-                    ImGui::TextDisabled(anyValid?"Нет оставляемых продаж":"Нет продаж с полным составом Legacy (25-50%)");
-                }
+                else if (saleTab==0) ImGui::TextDisabled("Конфликтов нет");
+                else ImGui::TextDisabled("Защищённых продаж нет");
             }
             ImGui::EndChild();
             ImGui::EndDisabled();

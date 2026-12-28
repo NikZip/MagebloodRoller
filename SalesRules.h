@@ -13,7 +13,8 @@ struct SaleVerdict {
     bool valid=false;
     int rule=-1;
     int groupRule=-1;
-    int through=0;
+    int through=0;        // самый высокий порог, действующий на этот пояс
+    int groupThrough=0;   // порог именно той группы, что дала этот состав (0 — группы нет)
 };
 
 constexpr SaleVerdict saleVerdict(const roller::Rules& rules, const history::Sale& sale) {
@@ -32,6 +33,7 @@ constexpr SaleVerdict saleVerdict(const roller::Rules& rules, const history::Sal
     SaleVerdict result;
     result.valid=true;
     result.through=(std::max)(gThrough,cThrough);
+    result.groupThrough=gThrough;
     if (gThrough>=sale.effect) { result.state=SaleState::Conflict; result.groupRule=gRule; return result; }
     if (cThrough>=sale.effect) { result.state=SaleState::Conflict; result.rule=cRule; return result; }
     if (result.through>0) {
@@ -104,7 +106,7 @@ constexpr bool selfTest() {
     roller::Rules r1;
     if (!r1.addCombination({1,5},30)) return false;
     auto v=saleVerdict(r1,s1);
-    if (!v.valid || v.state!=SaleState::Conflict || v.rule!=0 || v.through!=30) return false;
+    if (!v.valid || v.state!=SaleState::Conflict || v.rule!=0 || v.through!=30 || v.groupThrough!=0) return false;
     v=saleVerdict(r1,s2);
     if (v.state!=SaleState::Protected || v.rule!=0) return false;
     // (b) невалидные входы: !hasLegacy, effect 24/51/-1, невалидный id → None, valid=false.
@@ -147,15 +149,15 @@ constexpr bool selfTest() {
     roller::Rules r5; r5.excludeGroup({1,4,5,12},40); r5.addCombination({1,5},30);
     history::Sale s11{}; s11.hasLegacy=true; s11.effect=35; s11.legacy={1,4,5,12};
     v=saleVerdict(r5,s11);
-    if (v.state!=SaleState::Conflict || v.through!=40 || v.rule!=-1 || v.groupRule!=0) return false;
+    if (v.state!=SaleState::Conflict || v.through!=40 || v.rule!=-1 || v.groupRule!=0 || v.groupThrough!=40) return false;
     // (g2) combo сильнее группы (50>40), но группа сама конфликтует (40>=35) → combo-фикс не спасает → причина группы.
     roller::Rules r5b; r5b.excludeGroup({1,4,5,12},40); r5b.addCombination({1,5},50);
     v=saleVerdict(r5b,s11);
-    if (v.state!=SaleState::Conflict || v.rule!=-1 || v.groupRule!=0) return false;
+    if (v.state!=SaleState::Conflict || v.rule!=-1 || v.groupRule!=0 || v.through!=50 || v.groupThrough!=40) return false;
     // (g3) группа ниже effect (30<35), combo конфликтует (50>=35) → причина combo: rule=0, groupRule=-1.
     roller::Rules r5c; r5c.excludeGroup({1,4,5,12},30); r5c.addCombination({1,5},50);
     v=saleVerdict(r5c,s11);
-    if (v.state!=SaleState::Conflict || v.rule!=0 || v.groupRule!=-1) return false;
+    if (v.state!=SaleState::Conflict || v.rule!=0 || v.groupRule!=-1 || v.groupThrough!=30) return false;
     // (g4) равные пороги 40/40, effect=35 → группа приоритетна (combo-фикс не нужен): rule=-1.
     roller::Rules r5d; r5d.excludeGroup({1,4,5,12},40); r5d.addCombination({1,5},40);
     v=saleVerdict(r5d,s11);
@@ -173,7 +175,7 @@ constexpr bool selfTest() {
     if (!groupCovered(r7,g1)) return false;                 // 40 >= 35, состав покрыт
     roller::GroupRule g2{roller::Group{{1,4,5,-1},1},50};
     if (groupCovered(r7,g2)) return false;                  // 40 < 50 → не покрыта
-    // (i) старый журнал с повторами: combo {1,1} НЕ покрывает группу {1,5,5,5}: нужен слот 5.
+    // (i) старый журнал с повторами: combo {1,1} НЕ покрывает группу {1,5,5,5} — в группе только один слот 1, второму не хватает пары.
     roller::Rules r8; r8.addCombination({1,1},30);          // допустимо: дубли в combo из старого журнала
     roller::GroupRule g3{roller::Group{{1,5,-1,-1},2},30}; // {1,5,5,5}
     if (groupCovered(r8,g3)) return false;                  // combo {1,1} не содержит 5
