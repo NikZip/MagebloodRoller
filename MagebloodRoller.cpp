@@ -480,6 +480,7 @@ class Roller final : public PluginSDK::Plugin {
     std::vector<Legacy> marked;
     std::vector<Sale> sales;
     std::string sessionCookie, sessionStatus;
+    std::string omenWarn;
     char sessionInput[4200]{};
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
@@ -818,10 +819,44 @@ class Roller final : public PluginSDK::Plugin {
         if (!releaseShift()) why+=". Нажмите и отпустите левый Shift";
         noticeUntil=GetTickCount64()+6000; phase=Idle; status=why; queue.clear();
     }
+    bool omenGuard(HWND window) {
+        auto bag=ctx()->Inventory.ReadSnapshot(1);
+        std::vector<const PluginSDK::InventoryItem*> omens;
+        for (const auto& it:bag.Value.Items)
+            if (it.BaseTypeName=="Omen of the Blessed" || it.UniqueName=="Omen of the Blessed")
+                omens.push_back(&it);
+        if (omens.empty()) return true;
+        for (const auto* omen:omens) {
+            auto state=omenArmed(window,*omen);
+            if (state==OmenState::Unknown) {
+                omenWarn="Omen of the Blessed: состояние не прочитано — не тронут";
+                dbgLog("omen: captura unknown, не трогаю");
+                continue;
+            }
+            if (state==OmenState::NotArmed) continue;
+            dbgLog("omen: armed, уношу в сток");
+            auto tabs=ctx()->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
+            int tab=-1;
+            for (const auto& t:tabs.Tabs) if (t.IsActive==1) tab=t.Index;
+            if (tab<0) { dbgLog("omen: сток не открыт"); return false; }
+            auto stash=ctx()->Inventory.ReadSnapshot(tab);
+            POINT dst;
+            if (!emptyStashCell(stash,dst)) { dbgLog("omen: нет пустой ячейки"); omenWarn="Сток полон — освободите место"; return false; }
+            POINT src{int(omen->ScreenX+omen->ScreenW/2),int(omen->ScreenY+omen->ScreenH/2)};
+            if (!dragMouse(window,src,dst)) { dbgLog("omen: drag не удался"); return false; }
+            Sleep(300);
+            auto bag2=ctx()->Inventory.ReadSnapshot(1);
+            for (const auto& it:bag2.Value.Items)
+                if (it.Address==omen->Address) { dbgLog("omen: остался в рюкзаке"); omenWarn="Omen не ушёл из рюкзака"; return false; }
+        }
+        return true;
+    }
     void requestStart(bool fromButton) {
         if (!loadError.empty()) return stop(loadError);
         if (!ctx()->Game.IsInGame()) return stop("Войдите в игру");
         if (limit<0) return stop("Лимит не может быть отрицательным");
+        omenWarn.clear();
+        if (!omenGuard(ctx()->Game.GetGameWindow())) return stop("Omen of the Blessed в рюкзаке — освободите сток или уберите вручную");
         phase=Countdown;
         deadline=GetTickCount64()+(fromButton?5000:0);
         status="Закройте меню и вернитесь в игру. F9 — отмена";
@@ -1324,6 +1359,7 @@ public:
         ImGui::Separator();
         std::string beltsHeader="Рюкзак · "+std::to_string(belts.size())+" Mageblood";
         if (ImGui::CollapsingHeader(beltsHeader.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!omenWarn.empty()) ImGui::TextColored(red,"%s",omenWarn.c_str());
             ImGui::BeginDisabled(!idle);
             if (belts.empty()) ImGui::TextDisabled("Mageblood не найден в рюкзаке");
             else if (ImGui::BeginTable(showPrices?"pricedBelts":"beltsTable",showPrices?6:5,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
