@@ -303,12 +303,9 @@ bool sendMouse(HWND window,POINT p,MouseAction action) {
 
 enum class OmenState { Armed, NotArmed, Unknown };
 
-OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item,std::string& trace) {
-    trace="rect="+std::to_string(int(item.ScreenX))+","+std::to_string(int(item.ScreenY))+
-          " "+std::to_string(int(item.ScreenW))+"x"+std::to_string(int(item.ScreenH))+
-          " valid="+std::to_string(int(item.ScreenValid));
-    if (!item.ScreenValid || !window) { trace+=" fail=no-rect"; return OmenState::Unknown; }
-    int w=int(item.ScreenW), h=int(item.ScreenH);
+OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
+    trace="rect="+std::to_string(pos.x)+","+std::to_string(pos.y)+" "+std::to_string(w)+"x"+std::to_string(h);
+    if (!window) { trace+=" fail=no-window"; return OmenState::Unknown; }
     if (w<8 || h<8 || w>512 || h>512) { trace+=" fail=size"; return OmenState::Unknown; }
     POINT origin{};
     if (!ClientToScreen(window,&origin)) { trace+=" fail=no-client-origin"; return OmenState::Unknown; }
@@ -319,7 +316,7 @@ OmenState omenArmed(HWND window,const PluginSDK::InventoryItem& item,std::string
     HBITMAP bmp=CreateCompatibleBitmap(screen,w,h);
     HGDIOBJ old=SelectObject(mem,bmp);
     int red=0,black=0,total=0;
-    int capX=origin.x+int(item.ScreenX), capY=origin.y+int(item.ScreenY);
+    int capX=origin.x+pos.x, capY=origin.y+pos.y;
     if (!BitBlt(mem,0,0,w,h,screen,capX,capY,SRCCOPY)) {
         trace+=" fail=bitblt at "+std::to_string(capX)+","+std::to_string(capY);
     } else {
@@ -762,8 +759,18 @@ class Roller final : public PluginSDK::Plugin {
                 omens.push_back(&it);
         if (omens.empty()) return true;
         for (const auto* omen:omens) {
+            POINT pos; int w=0,h=0;
+            if (omen->ScreenValid && omen->ScreenW>0 && omen->ScreenH>0) {
+                pos={LONG(omen->ScreenX),LONG(omen->ScreenY)};
+                w=int(omen->ScreenW); h=int(omen->ScreenH);
+            } else {
+                auto& grid=bag.Value.Grid;
+                if (!grid.Valid || grid.CellSize<1) { dbgLog("omen: нет ни rect, ни grid"); omenWarn="Omen: позиция не определена — не тронут"; continue; }
+                pos={LONG(grid.GridScreenX+omen->SlotX*grid.CellSize),LONG(grid.GridScreenY+omen->SlotY*grid.CellSize)};
+                w=int(omen->Width*grid.CellSize); h=int(omen->Height*grid.CellSize);
+            }
             std::string trace;
-            auto state=omenArmed(window,*omen,trace);
+            auto state=omenArmed(window,pos,w,h,trace);
             dbgLog("omen: state="+std::to_string(int(state))+" "+trace);
             if (state==OmenState::Unknown) {
                 omenWarn="Omen of the Blessed: состояние не прочитано — не тронут";
@@ -778,7 +785,7 @@ class Roller final : public PluginSDK::Plugin {
             auto stash=ctx()->Inventory.ReadSnapshot(tab);
             POINT dst;
             if (!emptyStashCell(stash,dst)) { dbgLog("omen: нет пустой ячейки"); omenWarn="Сток полон — освободите место"; return false; }
-            POINT src{int(omen->ScreenX+omen->ScreenW/2),int(omen->ScreenY+omen->ScreenH/2)};
+            POINT src{pos.x+w/2,pos.y+h/2};
             if (!dragMouse(window,src,dst)) { dbgLog("omen: drag не удался"); return false; }
             Sleep(300);
             auto bag2=ctx()->Inventory.ReadSnapshot(1);
@@ -1470,4 +1477,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.8","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.9","Nik","Automated rerolls with budget controls.")
