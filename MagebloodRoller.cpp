@@ -1298,7 +1298,7 @@ public:
             {
                 auto tokens=queryTokens(comboSearch);
                 for (int i:ruleOrder(rules.combinations,groupSort,0))
-                    if (matchesQuery(tokens,describeCombo(rules.combinations[i]))) comboOrder.push_back(i);
+                    if (matchesQuery(tokens,describeCombo(rules.combinations[i])+(rules.combinations[i].noDup?" без дублей":""))) comboOrder.push_back(i);
             }
             ImGui::PushID("comboList");
             ImGui::BeginChild("comboListScroll",ImVec2(0,190.0f),ImGuiChildFlags_Borders);
@@ -1518,7 +1518,8 @@ public:
             ImGui::PopStyleColor();
             ImGui::PopID();
             if (saleFilterSize>0 && filterRule>=0) {
-                ImGui::TextColored(red,"фильтр по правилу: %s",describeCombo(rules.combinations[filterRule]).c_str());
+                const std::string filterLabel=describeCombo(rules.combinations[filterRule])+(rules.combinations[filterRule].noDup?" без дублей":"");
+                ImGui::TextColored(red,"фильтр по правилу: %s",filterLabel.c_str());
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Сбросить##salefilter")) { saleFilterKey={-1,-1,-1,-1}; saleFilterSize=0; }
             }
@@ -1540,7 +1541,7 @@ public:
                     ImGui::PushStyleColor(ImGuiCol_Text,red);
                     const int ruleIdx=(v.rule>=0&&v.rule<int(rules.combinations.size()))?v.rule:-1;
                     const int groupIdx=(v.groupRule>=0&&v.groupRule<int(rules.groups.size()))?v.groupRule:-1;
-                    if (ruleIdx>=0) ImGui::TextUnformatted(("Зароллит: «"+describeCombo(rules.combinations[ruleIdx])+"» до "+std::to_string(v.through)+"% — пояс продан на "+std::to_string(sale->effect)+"%").c_str());
+                    if (ruleIdx>=0) ImGui::TextUnformatted(("Зароллит: «"+describeCombo(rules.combinations[ruleIdx])+(rules.combinations[ruleIdx].noDup?", без дублей":"")+"» до "+std::to_string(v.through)+"% — пояс продан на "+std::to_string(sale->effect)+"%").c_str());
                     else if (groupIdx>=0) ImGui::TextUnformatted(("Зароллит: группа «"+comp+"» с порогом "+std::to_string(v.groupThrough)+"% — пояс продан на "+std::to_string(sale->effect)+"%").c_str());
                     else ImGui::TextUnformatted("Зароллит: в составе есть всегда исключаемый Legacy");
                     ImGui::PopStyleColor();
