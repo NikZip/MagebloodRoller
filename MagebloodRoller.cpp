@@ -1230,6 +1230,18 @@ public:
                 }
             }
             ImGui::Spacing();
+            auto queryTokens=[&](const char* text){
+                std::vector<std::string> tokens; std::string token;
+                std::istringstream ss(history::lower(text));
+                while (ss>>token) tokens.push_back(token);
+                return tokens;
+            };
+            auto matchesQuery=[&](const std::vector<std::string>& tokens,const std::string& name){
+                if (tokens.empty()) return true;
+                std::string lower=history::lower(name);
+                for (const auto& t:tokens) if (lower.find(t)==std::string::npos) return false;
+                return true;
+            };
             ImGui::SeparatorText("Правила");
             ImGui::TextDisabled("Ручные сочетания с учётом повторов (%d)",int(rules.combinations.size()));
             ImGui::PushID("comboEditor");
@@ -1275,16 +1287,9 @@ public:
             ImGui::InputText("Поиск правил##comboSearch",comboSearch,sizeof(comboSearch));
             std::vector<int> comboOrder;
             {
-                std::string query=history::lower(comboSearch);
-                std::vector<std::string> tokens;
-                { std::string token; std::istringstream ss(query); while (ss>>token) tokens.push_back(token); }
-                for (int i:ruleOrder(rules.combinations,groupSort,0)) {
-                    if (tokens.empty()) { comboOrder.push_back(i); continue; }
-                    std::string name=history::lower(describeCombo(rules.combinations[i]));
-                    bool all=true;
-                    for (const auto& t:tokens) if (name.find(t)==std::string::npos) { all=false; break; }
-                    if (all) comboOrder.push_back(i);
-                }
+                auto tokens=queryTokens(comboSearch);
+                for (int i:ruleOrder(rules.combinations,groupSort,0))
+                    if (matchesQuery(tokens,describeCombo(rules.combinations[i]))) comboOrder.push_back(i);
             }
             ImGui::PushID("comboList");
             ImGui::BeginChild("comboListScroll",ImVec2(0,190.0f),ImGuiChildFlags_Borders);
@@ -1366,18 +1371,11 @@ public:
             }
             std::vector<int> order;
             {
-                std::string query=history::lower(groupSearch);
-                std::vector<std::string> tokens;
-                { std::string token; std::istringstream ss(query); while (ss>>token) tokens.push_back(token); }
+                auto tokens=queryTokens(groupSearch);
                 for (int i:ruleOrder(rules.groups,groupSort,groupFilter)) {
                     const auto& group=rules.groups[i];
                     if (hideCoveredGroups && sales::groupCovered(rules,group)) continue;
-                    if (!tokens.empty()) {
-                        std::string name=history::lower(describeValues(group.ids.data(),4-group.duplicates));
-                        bool all=true;
-                        for (const auto& t:tokens) if (name.find(t)==std::string::npos) { all=false; break; }
-                        if (!all) continue;
-                    }
+                    if (!matchesQuery(tokens,describeValues(group.ids.data(),4-group.duplicates))) continue;
                     order.push_back(i);
                 }
             }
