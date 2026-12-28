@@ -83,9 +83,11 @@ void testDecideMatrix() {
     for (const Belt& belt:kBelts) {
         for (int noDup=0;noDup<2;++noDup) {
             for (int through:kThresholds) {
+                auto rules=rulesWithoutExcluded();
+                check(rules.addCombination({Gold,Silver},through,noDup!=0),
+                      std::string("правило {Gold,Silver} до ")+std::to_string(through)+"% добавлено"
+                      +(noDup?", без дублей":""));
                 for (int effect:kThresholds) {
-                    auto rules=rulesWithoutExcluded();
-                    rules.addCombination({Gold,Silver},through,noDup!=0);
                     const bool matched=has(belt.ids,Gold)&&has(belt.ids,Silver)&&(belt.duplicates==0||noDup==0);
                     const bool wantRoll=matched&&(through==50||effect<=through);
                     const auto got=rules.decide(belt.ids,effect);
@@ -98,6 +100,60 @@ void testDecideMatrix() {
                 }
             }
         }
+    }
+}
+
+// Оракул, записанный руками из требования, а не выведенный из кода:
+// {индекс пояса, порог правила, эффект, ожидалось с «без дублей», ожидалось без флага}
+struct Expect { int belt,through,effect,noDupRoll,plainRoll; };
+
+const Expect kOracle[]={
+    {0,30,30,false,false},  // Gold x4 — Silver нет, не рероллится ничем
+    {1,30,30,false,true},   // Gold x3 + Silver: дубли есть — только обычное правило
+    {2,30,30,false,true},   // Gold x2 + Silver x2
+    {3,30,30,false,true},   // Gold + Silver x3
+    {4,30,30,false,true},   // Gold + Silver + Ruby x2
+    {5,30,30,true, true},   // Gold + Silver + Ruby + Topaz — единственный без дублей
+    {6,30,30,false,true},   // Gold x2 + Silver + Ruby
+    {1,50,25,false,true},   // «Все %» рероллит любой эффект, если правило сработало
+    {5,50,25,true, true},
+    {5,50,50,true, true},
+    {1,25,30,false,false},  // эффект выше порога — стоит
+    {5,25,30,false,false},
+    {1,45,50,false,false},
+    {5,45,50,false,false},  // правило сработало, но эффект 50% выше порога 45%
+};
+
+void testOracle() {
+    for (const Expect& expect:kOracle) {
+        const Belt& belt=kBelts[expect.belt];
+        for (int noDup=0;noDup<2;++noDup) {
+            auto rules=rulesWithoutExcluded();
+            rules.addCombination({Gold,Silver},expect.through,noDup!=0);
+            const bool want=noDup?expect.noDupRoll!=0:expect.plainRoll!=0;
+            const auto got=rules.decide(belt.ids,expect.effect);
+            check(got==(want?roller::Roll:roller::Keep),
+                  std::string("оракул: ")+belt.name+" | "+std::to_string(expect.through)+"%"
+                  +(noDup?", без дублей":"")+" | эффект "+std::to_string(expect.effect)+"%"
+                  +" | ожидалось "+resultName(want?roller::Roll:roller::Keep)+" получено "+resultName(got));
+        }
+    }
+}
+
+void testRuleShape() {
+    auto rules=rulesWithoutExcluded();
+    check(!rules.addCombination({Gold},30),"одно Legacy правилом не считается");
+    check(!rules.addCombination({Gold,Silver},24),"порог ниже 25% отклонён");
+    check(!rules.addCombination({Gold,Silver},51),"порог выше 50% отклонён");
+    check(rules.addCombination({Gold,Silver,Ruby},30),"тройка Legacy — правило");
+    check(rules.decide({Gold,Silver,3,13},30)==roller::Keep,
+          "тройка {Gold,Silver,Ruby} не срабатывает на поясе без Ruby");
+    check(rules.decide({Gold,Silver,Ruby,Ruby},30)==roller::Roll,
+          "тройка {Gold,Silver,Ruby} срабатывает на поясе с Ruby");
+    {   // инвариант самого правила: состав меньше двух Legacy невалиден
+        const roller::Combo one{30,{Gold,-1,-1,-1},1,false};
+        check(!roller::Rules{}.containsAll({Gold,Silver,3,13},one,0),
+              "сочетание из одного Legacy не валидно и ни на что не влияет");
     }
 }
 
@@ -176,6 +232,13 @@ void testSalesVerdicts() {
         check(verdict.state==sales::SaleState::Conflict&&verdict.rule==0,
               "продажа plain-пояса конфликтует с правилом без дублей");
     }
+    {   // эффект продажи ровно равен порогу группы — это конфликт, а не защита
+        auto rules=rulesWithoutExcluded();
+        rules.excludeGroup({Gold,Silver,Silver,Silver},30);
+        const auto verdict=sales::saleVerdict(rules,saleOf(kBelts[3],30));
+        check(verdict.state==sales::SaleState::Conflict&&verdict.groupRule==0,
+              "продажа с эффектом ровно равным порогу группы — конфликт");
+    }
     {   // защита: порог ниже эффекта продажи
         auto rules=rulesWithoutExcluded();
         rules.addCombination({Gold,Silver},45,false);
@@ -224,6 +287,8 @@ void testExcludedStillWins() {
 int main() {
     testBeltTable();
     testDecideMatrix();
+    testOracle();
+    testRuleShape();
     testNoDupSpotChecks();
     testGroupRuleInteraction();
     testCoverageCount();
