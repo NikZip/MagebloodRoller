@@ -565,6 +565,10 @@ class Roller final : public PluginSDK::Plugin {
     std::array<int,4> saleFilterKey{-1,-1,-1,-1};
     int saleFilterSize=0;
     int saleTab=0;
+    std::vector<roller::Group> groupSel;
+    char groupSearch[64]={};
+    bool hideCoveredGroups=true;
+    int bulkThrough=50;
     std::string storageError;
     std::string loadError="Правила ещё не загружены";
     std::filesystem::path dataFolder;
@@ -1314,29 +1318,133 @@ public:
                 saveJournal();
             }
             ImGui::Spacing();
+            ImGui::SetNextItemWidth(180.0f);
+            ImGui::InputText("Поиск групп##groupSearch",groupSearch,sizeof(groupSearch));
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(200.0f);
+            ImGui::Combo("Показать группы",&groupFilter,"Все группы\0Только с дублями\0Без дублей\0Ровно 1 дубль\0Ровно 2 дубля\0Ровно 3 дубля\0");
+            ImGui::SameLine();
+            ImGui::Checkbox("Скрывать покрытыми правилами",&hideCoveredGroups);
             ImGui::SetNextItemWidth(235.0f);
             ImGui::Combo("Сортировка исключений",&groupSort,"По порядку добавления\0Больше дублей сначала\0Без дублей сначала\0По комбинации (A–Z)\0");
-            ImGui::SetNextItemWidth(235.0f);
-            ImGui::Combo("Показать группы",&groupFilter,"Все группы\0Только с дублями\0Без дублей\0Ровно 1 дубль\0Ровно 2 дубля\0Ровно 3 дубля\0");
-            auto groups=ruleOrder(rules.groups,groupSort,groupFilter);
-            ImGui::Text("Исключённые группы (%d из %d)",int(groups.size()),int(rules.groups.size()));
-            if (groupFilter) ImGui::TextDisabled("Скрытые группы продолжают действовать");
-            ImGui::PushID("groups");
-            int removeGroup=-1;
-            for (int i:groups) {
-                auto& group=rules.groups[i];
-                ImGui::PushID(i);
-                if (ImGui::Button("Убрать")) removeGroup=i;
+            if (!groupSel.empty()) {
+                ImGui::Text("Выбрано: %d",int(groupSel.size()));
                 ImGui::SameLine();
-                if (threshold(group.through)) saveJournal();
-                ImGui::SameLine();
-                constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
-                ImGui::TextWrapped("%s · %s",describeValues(group.ids.data(),4-group.duplicates).c_str(),counts[group.duplicates]);
+                ImGui::PushID("bulkThrough");
+                threshold(bulkThrough);
                 ImGui::PopID();
+                ImGui::SameLine();
+                if (ImGui::Button("Установить порог")) {
+                    for (auto& gr:rules.groups)
+                        for (const auto& sel:groupSel)
+                            if (gr.ids==sel.ids && gr.duplicates==sel.duplicates) { gr.through=bulkThrough; break; }
+                    groupSel.clear();
+                    saveJournal();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Убрать выбранные")) {
+                    for (const auto& sel:groupSel)
+                        for (auto it=rules.groups.begin();it!=rules.groups.end();++it)
+                            if (it->ids==sel.ids && it->duplicates==sel.duplicates) { rules.groups.erase(it); break; }
+                    groupSel.clear();
+                    saveJournal();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Снять выделение")) groupSel.clear();
+            }
+            std::vector<int> order;
+            {
+                std::string query=history::lower(groupSearch);
+                std::vector<std::string> tokens;
+                { std::string token; std::istringstream ss(query); while (ss>>token) tokens.push_back(token); }
+                for (int i:ruleOrder(rules.groups,groupSort,groupFilter)) {
+                    const auto& group=rules.groups[i];
+                    if (hideCoveredGroups && sales::groupCovered(rules,group)) continue;
+                    if (!tokens.empty()) {
+                        std::string name=history::lower(describeValues(group.ids.data(),4-group.duplicates));
+                        bool all=true;
+                        for (const auto& t:tokens) if (name.find(t)==std::string::npos) { all=false; break; }
+                        if (!all) continue;
+                    }
+                    order.push_back(i);
+                }
+            }
+            int uncoveredCount=0;
+            for (const auto& group:rules.groups) if (!sales::groupCovered(rules,group)) ++uncoveredCount;
+            ImGui::Text("Исключённые группы (не покрыты правилами: %d) — показано %d из %d",uncoveredCount,int(order.size()),int(rules.groups.size()));
+            if (hideCoveredGroups) ImGui::TextDisabled("Скрытые группы продолжают действовать");
+            std::vector<int> toRemove;
+            ImGui::PushID("groupsTable");
+            if (ImGui::BeginTable("groupsTable",6,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_ScrollY,ImVec2(0,236.0f))) {
+                ImGui::TableSetupScrollFreeze(0,1);
+                ImGui::TableSetupColumn("##sel",ImGuiTableColumnFlags_WidthFixed,26.0f);
+                ImGui::TableSetupColumn("№",ImGuiTableColumnFlags_WidthFixed,36.0f);
+                ImGui::TableSetupColumn("Состав",ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Дубли",ImGuiTableColumnFlags_WidthFixed,90.0f);
+                ImGui::TableSetupColumn("Порог",ImGuiTableColumnFlags_WidthFixed,110.0f);
+                ImGui::TableSetupColumn("##del",ImGuiTableColumnFlags_WidthFixed,30.0f);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                bool allSel=!order.empty();
+                for (int i:order) {
+                    const auto& g=rules.groups[i];
+                    bool found=false;
+                    for (const auto& sel:groupSel) if (g.ids==sel.ids && g.duplicates==sel.duplicates) { found=true; break; }
+                    if (!found) { allSel=false; break; }
+                }
+                if (ImGui::Checkbox("##selall",&allSel)) {
+                    if (allSel) {
+                        for (int i:order) {
+                            const auto& g=rules.groups[i];
+                            bool found=false;
+                            for (const auto& sel:groupSel) if (g.ids==sel.ids && g.duplicates==sel.duplicates) { found=true; break; }
+                            if (!found) groupSel.push_back(roller::Group{g.ids,g.duplicates});
+                        }
+                    } else groupSel.clear();
+                }
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted("№");
+                ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted("Состав");
+                ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted("Дубли");
+                ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted("Порог");
+                ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted("");
+                constexpr const char* counts[]={"без дублей","1 дубль","2 дубля","3 дубля"};
+                for (int i:order) {
+                    auto& group=rules.groups[i];
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    bool sel=false;
+                    for (const auto& s:groupSel) if (group.ids==s.ids && group.duplicates==s.duplicates) { sel=true; break; }
+                    if (ImGui::Checkbox("##rowsel",&sel)) {
+                        if (sel) {
+                            bool found=false;
+                            for (const auto& s:groupSel) if (group.ids==s.ids && group.duplicates==s.duplicates) { found=true; break; }
+                            if (!found) groupSel.push_back(roller::Group{group.ids,group.duplicates});
+                        } else {
+                            for (auto it=groupSel.begin();it!=groupSel.end();++it)
+                                if (it->ids==group.ids && it->duplicates==group.duplicates) { groupSel.erase(it); break; }
+                        }
+                    }
+                    ImGui::TableSetColumnIndex(1); ImGui::Text("%d",i+1);
+                    ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(describeValues(group.ids.data(),4-group.duplicates).c_str());
+                    ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(counts[group.duplicates]);
+                    ImGui::TableSetColumnIndex(4);
+                    ImGui::PushID(i);
+                    if (threshold(group.through)) saveJournal();
+                    ImGui::PopID();
+                    ImGui::TableSetColumnIndex(5);
+                    if (ImGui::SmallButton("X##del")) toRemove.push_back(i);
+                }
+                ImGui::EndTable();
             }
             ImGui::PopID();
-            if (removeGroup>=0) {
-                rules.groups.erase(rules.groups.begin()+removeGroup);
+            if (!toRemove.empty()) {
+                for (int i:toRemove) {
+                    const auto g=roller::Group{rules.groups[i].ids,rules.groups[i].duplicates};
+                    for (auto it=groupSel.begin();it!=groupSel.end();)
+                        if (it->ids==g.ids && it->duplicates==g.duplicates) it=groupSel.erase(it); else ++it;
+                }
+                std::sort(toRemove.begin(),toRemove.end());
+                for (auto it=toRemove.rbegin();it!=toRemove.rend();++it) rules.groups.erase(rules.groups.begin()+*it);
                 saveJournal();
             }
             ImGui::EndDisabled();
