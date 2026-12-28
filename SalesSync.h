@@ -1,0 +1,235 @@
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "Trade.h"
+#include "TradeHistory.h"
+#include "Session.h"
+#include <optional>
+#include <set>
+
+namespace salesync {
+using Json=pricing::Json;
+using Array=pricing::Array;
+using Value=winrt::Windows::Data::Json::JsonValue;
+inline constexpr const wchar_t* host=L"magebloodselled-default-rtdb.europe-west1.firebasedatabase.app";
+inline const std::wstring groupPath=L"/groups/friends/sales";
+
+inline std::string saleId(const std::string& key) {
+    std::string out;
+    out.reserve(key.size());
+    for (char c:key) out+=(c=='.'||c=='#'||c=='$'||c=='/'||c=='['||c==']')?'_':c;
+    return out;
+}
+
+inline Json serialize(const history::Sale& sale) {
+    Json json;
+    history::put(json,L"key",sale.key);
+    history::put(json,L"time",sale.time);
+    history::put(json,L"league",sale.league);
+    history::put(json,L"effect",sale.effect);
+    history::put(json,L"charms",sale.charms);
+    json.SetNamedValue(L"amount",Value::CreateNumberValue(sale.amount));
+    history::put(json,L"currency",sale.currency);
+    json.SetNamedValue(L"hasLegacy",Value::CreateBooleanValue(sale.hasLegacy));
+    Array legacy;
+    for (int id:sale.legacy) legacy.Append(Value::CreateNumberValue(id));
+    json.SetNamedValue(L"legacy",legacy);
+    return json;
+}
+
+inline std::optional<history::Sale> deserialize(const Json& json) {
+    history::Sale sale;
+    sale.key=winrt::to_string(json.GetNamedString(L"key",L""));
+    sale.time=winrt::to_string(json.GetNamedString(L"time",L""));
+    sale.league=winrt::to_string(json.GetNamedString(L"league",L""));
+    sale.effect=int(json.GetNamedNumber(L"effect",-1));
+    sale.charms=int(json.GetNamedNumber(L"charms",0));
+    sale.amount=json.GetNamedNumber(L"amount",0);
+    sale.currency=winrt::to_string(json.GetNamedString(L"currency",L""));
+    sale.hasLegacy=json.GetNamedBoolean(L"hasLegacy",false);
+    auto legacy=json.GetNamedArray(L"legacy");
+    sale.legacy.fill(-1);
+    if (sale.key.empty() || sale.time.empty() || sale.time.size()>40 || legacy.Size()!=4 ||
+        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64) return std::nullopt;
+    for (unsigned i=0;i<4;++i) {
+        double v=legacy.GetNumberAt(i);
+        if (!(v>=-1 && v<=65535 && v==std::floor(v))) return std::nullopt;
+        sale.legacy[i]=int(v);
+    }
+    return sale;
+}
+
+struct Account {
+    std::string key,uid,refresh,token;
+    uint64_t expires=0;
+};
+
+inline std::filesystem::path credFile(const std::filesystem::path& dir) { return dir/L"firebase.dp"; }
+
+inline void saveAccount(const std::filesystem::path& dir,const Account& account) {
+    std::error_code ec;
+    auto target=credFile(dir);
+    if (account.uid.empty()) {
+        std::filesystem::remove(target,ec);
+        return;
+    }
+    std::filesystem::create_directories(dir,ec);
+    auto temp=target;
+    temp+=L".tmp";
+    auto bytes=session::protect(account.key+"\n"+account.uid+"\n"+account.refresh);
+    std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+    out.write(bytes.data(),std::streamsize(bytes.size()));
+    out.close();
+    if (ec || !out || !MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(temp,ec);
+        throw std::runtime_error("Не удалось записать firebase.dp");
+    }
+}
+
+inline Account loadAccount(const std::filesystem::path& dir) {
+    auto target=credFile(dir);
+    std::error_code ec;
+    if (!std::filesystem::exists(target,ec)) {
+        if (ec) throw std::runtime_error("Недоступен firebase.dp");
+        return {};
+    }
+    auto size=std::filesystem::file_size(target,ec);
+    if (ec || size==0 || size>65536) throw std::runtime_error("Повреждён firebase.dp");
+    std::ifstream in(target,std::ios::binary);
+    std::string data(size,'\0');
+    if (!in.read(data.data(),std::streamsize(size))) throw std::runtime_error("Не читается firebase.dp");
+    Account account;
+    std::istringstream input(session::unprotect(data));
+    if (!std::getline(input,account.key) || !std::getline(input,account.uid) || !std::getline(input,account.refresh) ||
+        account.key.empty() || account.key.size()>160 || account.uid.empty() || account.uid.size()>128 ||
+        account.refresh.empty() || account.refresh.size()>16384) throw std::runtime_error("Повреждён firebase.dp");
+    return account;
+}
+
+struct HttpError: std::runtime_error {
+    int status;
+    bool unauthorized;
+    HttpError(int code,const std::string& message)
+        :std::runtime_error(message),status(code),unauthorized(code==401 || code==403) {}
+};
+
+struct Response { int status=0; std::string body; };
+
+inline Response request(const wchar_t* target,const wchar_t* method,const std::wstring& path,
+                        const std::string& body,const wchar_t* headers) {
+    using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
+    Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.6.3 (+https://github.com/NikZip/MagebloodRoller)",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
+    Handle server(WinHttpConnect(sess.get(),target,INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
+    Handle req(WinHttpOpenRequest(server.get(),method,path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
+    if (!sess || !server || !req ||
+        !WinHttpSetTimeouts(req.get(),3000,4000,6000,8000) ||
+        !WinHttpSendRequest(req.get(),headers,-1,body.empty()?nullptr:static_cast<void*>(const_cast<char*>(body.data())),
+            DWORD(body.size()),DWORD(body.size()),0) ||
+        !WinHttpReceiveResponse(req.get(),nullptr))
+        throw std::runtime_error("Firebase недоступен. Проверьте сеть");
+    DWORD status=0,size=sizeof(status);
+    WinHttpQueryHeaders(req.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr);
+    Response response{int(status),{}};
+    char chunk[8192];
+    DWORD n=0;
+    do {
+        if (!WinHttpReadData(req.get(),chunk,sizeof(chunk),&n) || response.body.size()+n>8388608)
+            throw std::runtime_error("Firebase: слишком большой ответ");
+        response.body.append(chunk,n);
+    } while (n);
+    if (status!=200 && status!=204)
+        throw HttpError(int(status),"Firebase отклонил запрос: HTTP "+std::to_string(status));
+    return response;
+}
+
+inline std::string form(const std::string& value) {
+    auto encoded=pricing::encode(value);
+    return std::string(encoded.begin(),encoded.end());
+}
+
+inline Json parse(const std::string& body) {
+    return Json::Parse(winrt::to_hstring(body));
+}
+
+inline Account authenticate(const Account& account,const std::string& email,const std::string& password) {
+    auto result=account;
+    if (email.empty()) {
+        if (!result.token.empty() && GetTickCount64()<result.expires) return result;
+        if (result.key.empty() || result.refresh.empty()) throw std::runtime_error("Firebase: нет сохранённого доступа");
+        std::string body="grant_type=refresh_token&refresh_token="+form(result.refresh);
+        auto json=parse(request(L"securetoken.googleapis.com",L"POST",L"/v1/token?key="+pricing::encode(result.key),
+            body,L"Content-Type: application/x-www-form-urlencoded\r\n").body);
+        if (winrt::to_string(json.GetNamedString(L"user_id",L""))!=result.uid)
+            throw std::runtime_error("Firebase: ответ не совпал с учётной записью");
+        result.token=winrt::to_string(json.GetNamedString(L"id_token",L""));
+        result.refresh=winrt::to_string(json.GetNamedString(L"refresh_token",winrt::to_hstring(result.refresh)));
+        result.expires=GetTickCount64()+(std::max)(int(json.GetNamedNumber(L"expires_in",3600))-300,60)*1000;
+    } else {
+        if (result.key.empty() || email.empty() || password.empty())
+            throw std::runtime_error("Укажите Web API key, email и пароль");
+        Json payload;
+        payload.SetNamedValue(L"email",Value::CreateStringValue(winrt::to_hstring(email)));
+        payload.SetNamedValue(L"password",Value::CreateStringValue(winrt::to_hstring(password)));
+        payload.SetNamedValue(L"returnSecureToken",Value::CreateBooleanValue(true));
+        auto json=parse(request(L"identitytoolkit.googleapis.com",L"POST",
+            L"/v1/accounts:signInWithPassword?key="+pricing::encode(result.key),
+            winrt::to_string(payload.Stringify()),L"Content-Type: application/json\r\n").body);
+        result.uid=winrt::to_string(json.GetNamedString(L"localId",L""));
+        result.token=winrt::to_string(json.GetNamedString(L"idToken",L""));
+        result.refresh=winrt::to_string(json.GetNamedString(L"refreshToken",L""));
+        result.expires=GetTickCount64()+(std::max)(int(json.GetNamedNumber(L"expiresIn",3600))-300,60)*1000;
+    }
+    if (result.uid.empty() || result.token.empty() || result.refresh.empty())
+        throw std::runtime_error("Firebase: неполный ответ входа");
+    return result;
+}
+
+struct Result {
+    Account account;
+    std::vector<history::Sale> remote;
+    int patched=0;
+    std::string error;
+    bool unauthorized=false;
+};
+
+inline Result sync(Account account,const std::string& email,const std::string& password,
+                   const std::vector<history::Sale>& local) {
+    Result result;
+    struct Apartment {
+        Apartment(){winrt::init_apartment();}
+        ~Apartment(){winrt::clear_factory_cache();winrt::uninit_apartment();}
+    } apartment;
+    try {
+        account=authenticate(account,email,password);
+        result.account=account;
+    } catch (const HttpError& e) { result.error=e.what(); result.unauthorized=e.unauthorized; return result; }
+      catch (const std::runtime_error& e) { result.error=e.what(); return result; }
+      catch (...) { result.error="Не удалось обработать вход Firebase"; return result; }
+    try {
+        auto auth=L".json?auth="+pricing::encode(account.token);
+        auto remote=parse(request(host,L"GET",groupPath+auth,{},L"Accept: application/json\r\n").body);
+        std::set<std::string> seen;
+        for (const auto& user:remote) {
+            if (user.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+            for (const auto& row:user.Value().GetObject()) {
+                if (row.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (auto sale=deserialize(row.Value().GetObject()))
+                    if (seen.insert(sale->key).second) result.remote.push_back(std::move(*sale));
+            }
+        }
+        Json patch;
+        for (const auto& sale:local)
+            if (!seen.count(sale.key)) patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(sale));
+        if (patch.Size()) {
+            result.patched=int(patch.Size());
+            request(host,L"PATCH",groupPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
+                winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
+        }
+    } catch (const HttpError& e) { result.error=e.what(); result.unauthorized=e.unauthorized; }
+      catch (const std::runtime_error& e) { result.error=e.what(); }
+      catch (...) { result.error="Не удалось обработать данные Firebase"; }
+    return result;
+}
+}

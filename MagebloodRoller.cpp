@@ -4,6 +4,7 @@
 #include "Trade.h"
 #include "Session.h"
 #include "TradeHistory.h"
+#include "SalesSync.h"
 #include "plugin_sdk/PluginUi.h"
 #include <cerrno>
 #include <charconv>
@@ -361,6 +362,41 @@ class Roller final : public PluginSDK::Plugin {
     uint64_t historyNext=0;
     std::string historyStatus;
     char historyLeagueText[256]{};
+    salesync::Account account;
+    std::future<salesync::Result> syncTask;
+    uint64_t syncNext=0;
+    std::string syncStatus;
+    char fbKey[160]{},fbEmail[256]{},fbPassword[514]{};
+    void syncTick(uint64_t now) {
+        if (syncTask.valid()) {
+            if (syncTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+            auto result=syncTask.get();
+            account=std::move(result.account);
+            if (!result.error.empty()) {
+                syncStatus=result.unauthorized?"Firebase: нет доступа. Проверьте Web API key и учётную запись":result.error;
+                syncNext=now+(result.unauthorized?1800000:300000);
+                dbgLog("firebase: "+result.error);
+            } else {
+                if (!account.uid.empty()) {
+                    try { salesync::saveAccount(dataFolder,account); }
+                    catch (...) { syncStatus="Не удалось сохранить firebase.dp"; }
+                }
+                auto before=historySales.size();
+                history::merge(historySales,historyKeys,result.remote);
+                if (historySales.size()!=before) {
+                    try { history::saveCache(dataFolder,historySales); }
+                    catch (...) { syncStatus="Не удалось записать sales_cache.json"; }
+                }
+                syncStatus="Firebase: синхронизировано"+(result.patched?(", выгружено "+std::to_string(result.patched)):"")+
+                    ", продаж всего "+std::to_string(historySales.size());
+                syncNext=now+1200000;
+                dbgLog("firebase: успех, новых +"+std::to_string(historySales.size()-before)+", выгружено "+std::to_string(result.patched));
+            }
+        }
+        if (syncTask.valid() || now<syncNext || account.uid.empty()) return;
+        try { syncTask=std::async(std::launch::async,salesync::sync,account,std::string(),std::string(),historySales); }
+        catch (...) { syncStatus="Не удалось запустить синхронизацию"; syncNext=now+60000; }
+    }
     void dbgLog(const std::string& text) {
         if (dbg.is_open()) { dbg<<"history "<<text<<'\n'; dbg.flush(); }
     }
@@ -395,6 +431,7 @@ class Roller final : public PluginSDK::Plugin {
                 try { history::saveCache(dataFolder,historySales); }
                 catch (...) { historyStatus="Не удалось записать sales_cache.json"; }
                 dbgLog("успех: всего "+std::to_string(historySales.size())+", новых +"+std::to_string(historySales.size()-before));
+                if (!account.uid.empty()) syncNext=0;
             }
         }
         if (historyTask.valid() || now<historyNext) return;
@@ -865,6 +902,8 @@ public:
         historySales=history::loadCache(dir,cacheError);
         for (auto& sale:historySales) historyKeys.insert(sale.key);
         if (!cacheError.empty()) historyStatus=cacheError;
+        try { account=salesync::loadAccount(dir); } catch (...) { account={}; }
+        if (!account.uid.empty()) { syncStatus="Firebase: аккаунт подключён"; syncNext=0; }
     }
     void SaveSettings() override {
         if (!loadError.empty()) return;
@@ -883,6 +922,7 @@ public:
     void OnDisable() override {
         stop("Отключено");
         if (historyTask.valid()) historyTask.wait();
+        if (syncTask.valid()) syncTask.wait();
         market.stop();
         market.finish(GetTickCount64());
         dbg.close();
@@ -898,6 +938,7 @@ public:
         }
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         historyTick(now);
+        syncTick(now);
         bool capture=PluginUi::IsCapturingHotkey();
         bool held=startKey && (GetAsyncKeyState(startKey)&0x8000);
         bool pressed=held && !startHeld && !capture; startHeld=held || capture;
@@ -1322,6 +1363,45 @@ public:
             }
             ImGui::Text("Загружено продаж из истории: %d",int(historySales.size()));
             if (!historyStatus.empty()) ImGui::TextDisabled("%s",historyStatus.c_str());
+            ImGui::Separator();
+            ImGui::TextUnformatted("Синхронизация продаж между друзьями (Firebase)");
+            if (account.uid.empty()) {
+                ImGui::TextWrapped("Каждый участник получает учётную запись Firebase (email и пароль) и Web API key проекта magebloodselled. Данные хранятся зашифрованными (DPAPI) в %APPDATA%\\MagebloodReroller\\firebase.dp.");
+                ImGui::SetNextItemWidth(320.0f);
+                ImGui::InputText("Web API Key##fbkey",fbKey,sizeof(fbKey),ImGuiInputTextFlags_Password);
+                ImGui::SetNextItemWidth(320.0f);
+                ImGui::InputText("Email##fbemail",fbEmail,sizeof(fbEmail));
+                ImGui::SetNextItemWidth(320.0f);
+                ImGui::InputText("Пароль##fbpass",fbPassword,sizeof(fbPassword),ImGuiInputTextFlags_Password);
+                if (ImGui::Button("Подключить") && !syncTask.valid()) {
+                    auto key=std::string_view(fbKey);
+                    auto email=std::string_view(fbEmail);
+                    if (key.empty() || key.size()>=sizeof(fbKey) || email.empty() || email.size()>=sizeof(fbEmail) ||
+                        email.find('@')==email.npos || fbPassword[0]=='\0') {
+                        syncStatus="Заполните Web API key, email и пароль";
+                    } else {
+                        salesync::Account pending;
+                        pending.key=fbKey;
+                        syncTask=std::async(std::launch::async,salesync::sync,pending,std::string(fbEmail),std::string(fbPassword),historySales);
+                        syncStatus="Подключение к Firebase...";
+                    }
+                    SecureZeroMemory(fbPassword,sizeof(fbPassword));
+                }
+            } else {
+                ImGui::TextColored(green,"Firebase подключён");
+                ImGui::SameLine();
+                ImGui::TextDisabled("(UID %s)",account.uid.c_str());
+                if (ImGui::Button("Синхронизировать") && !syncTask.valid()) {
+                    syncNext=0;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Отключить")) {
+                    try { salesync::saveAccount(dataFolder,{}); } catch (...) {}
+                    account={};
+                    syncStatus="Firebase отключён";
+                }
+            }
+            if (!syncStatus.empty()) ImGui::TextDisabled("%s",syncStatus.c_str());
         }
 
         if (ImGui::CollapsingHeader("Технические данные"))
