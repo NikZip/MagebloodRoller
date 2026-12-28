@@ -1,6 +1,7 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
 #include "Roll.h"
+#include "SalesRules.h"
 #include "Trade.h"
 #include "Session.h"
 #include "TradeHistory.h"
