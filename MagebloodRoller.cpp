@@ -338,9 +338,27 @@ class Roller final : public PluginSDK::Plugin {
     std::string comboHint;
     std::string storageError;
     bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
+    static std::filesystem::path dataDir() {
+        wchar_t buf[MAX_PATH]{};
+        if (!GetEnvironmentVariableW(L"APPDATA",buf,MAX_PATH)) return {};
+        auto dir=std::filesystem::path(buf)/L"MagebloodReroller";
+        std::error_code ec;
+        std::filesystem::create_directories(dir,ec);
+        return ec?std::filesystem::path{}:dir;
+    }
+    static void migrateLegacy(const std::filesystem::path& oldDir,const std::filesystem::path& newDir) {
+        if (oldDir.empty() || newDir.empty()) return;
+        for (const wchar_t* name:{L"journal.tsv",L"roller.ini",L"trade-budget.dat"}) {
+            std::error_code ec;
+            auto oldf=oldDir/name;
+            auto newf=newDir/name;
+            if (std::filesystem::exists(oldf,ec) && !std::filesystem::exists(newf,ec))
+                std::filesystem::copy_file(oldf,newf,std::filesystem::copy_options::none,ec);
+        }
+    }
     std::filesystem::path journalFile() const {
-        auto dir=DirectoryPath();
-        return dir.empty()?dir:dir/L"config"/L"journal.tsv";
+        auto dir=dataDir();
+        return dir.empty()?dir:dir/L"journal.tsv";
     }
     void saveJournal() {
         auto file=journalFile();
@@ -704,15 +722,17 @@ public:
     const char* GetName() const override { return "Mageblood Reroller"; }
     void OnEnable(bool) override {
         startHeld=true;
-        if (DirectoryPath().empty()) return;
-        auto file=DirectoryPath()/L"config"/L"roller.ini";
+        auto dir=dataDir();
+        if (DirectoryPath().empty() || dir.empty()) return;
+        migrateLegacy(DirectoryPath()/L"config",dir);
+        auto file=dir/L"roller.ini";
         int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());
         if (key>=VK_MBUTTON && key<=0xfe && key!=VK_F9 && !(key>=VK_LSHIFT && key<=VK_RMENU)) startKey=key;
         showPrices=GetPrivateProfileIntW(L"Roller",L"ShowPrices",0,file.c_str())==1;
         wchar_t league[256]{};
         GetPrivateProfileStringW(L"Roller",L"TradeLeague",L"",league,256,file.c_str());
         market.select(winrt::to_string(league));
-        if (!market.task.valid()) market.store.load(file.parent_path()/L"trade-budget.dat");
+        if (!market.task.valid()) market.store.load(dir/L"trade-budget.dat");
         proxyMode=GetPrivateProfileIntW(L"Roller",L"ProxyMode",0,file.c_str());
         wchar_t proxies[514]{};
         GetPrivateProfileStringW(L"Roller",L"TradeProxy",L"",proxies,514,file.c_str());
@@ -722,14 +742,11 @@ public:
         if (proxyMode<0 || proxyMode>3) proxyMode=0;
         loadJournal();
         dbg.close();
-        auto log=DirectoryPath()/L"config"/L"debug.log";
-        std::error_code ec;
-        std::filesystem::create_directories(log.parent_path(),ec);
-        dbg.open(log,std::ios::trunc);
+        dbg.open(dir/L"debug.log",std::ios::trunc);
     }
     void SaveSettings() override {
         if (DirectoryPath().empty()) return;
-        auto folder=DirectoryPath()/L"config";
+        auto folder=dataDir();
         std::error_code ec;
         std::filesystem::create_directories(folder,ec);
         auto file=folder/L"roller.ini";
@@ -1133,4 +1150,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.5.9","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.6.0","Nik","Automated rerolls with budget controls.")
