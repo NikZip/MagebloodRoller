@@ -30,7 +30,23 @@ struct Sale {
 
 inline std::string lower(std::string_view s) {
     std::string out(s);
-    for (auto& c:out) c=char(std::tolower(static_cast<unsigned char>(c)));
+    for (size_t i=0;i<out.size();++i) {
+        const unsigned char c=static_cast<unsigned char>(out[i]);
+        if (c<0x80) { out[i]=char(std::tolower(c)); continue; }
+        // А-Я и Ё в нижний регистр: побайтовый tolower кириллицу не трогает, и поиск по русскому
+        // становится регистрозависимым. Прочие не-ASCII байты остаются как есть.
+        if (i+1<out.size() && (c==0xD0 || c==0xD1)) {
+            const unsigned char next=static_cast<unsigned char>(out[i+1]);
+            if ((next&0xC0)==0x80) {
+                int cp=((c&0x1F)<<6)|(next&0x3F);
+                if (cp>=0x410 && cp<=0x42F) cp+=0x20;
+                else if (cp==0x401) cp=0x451;
+                out[i]=char(0xC0|(cp>>6));
+                out[i+1]=char(0x80|(cp&0x3F));
+                ++i;
+            }
+        }
+    }
     return out;
 }
 

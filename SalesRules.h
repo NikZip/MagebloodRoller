@@ -26,13 +26,13 @@ constexpr SaleVerdict saleVerdict(const roller::Rules& rules, const history::Sal
     int gThrough=0,gRule=-1;
     for (int i=0;i<int(rules.rules.size());++i) {
         const auto& rule=rules.rules[i];
-        if (!rule.exact || !rules.matches(sale.legacy,rule)) continue;
+        if (!rule.exact || !rules.matchesSale(sale.legacy,*group,rule)) continue;
         if (rule.through>gThrough) { gThrough=rule.through; gRule=i; }
     }
     int cThrough=0,cRule=-1;
     for (int i=0;i<int(rules.rules.size());++i) {
         const auto& rule=rules.rules[i];
-        if (rule.exact || !rules.matches(sale.legacy,rule)) continue;
+        if (rule.exact || !rules.matchesSale(sale.legacy,*group,rule)) continue;
         if (rule.through>cThrough) { cThrough=rule.through; cRule=i; }
     }
     SaleVerdict result;

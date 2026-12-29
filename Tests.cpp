@@ -357,12 +357,39 @@ void testUnifiedRuleModel() {
         check(rules.addRule({5,11},30,true,false),"то же точное — отдельное правило");
         check(rules.rules.size()==3,"три правила рядом");
     }
-    {   // ключ правила не зависит от порога и различает exact
+    {   // ключ правила не зависит от порога и различает exact и noDup
         roller::Rules rules;
         rules.addRule({5,11},30,false,false);
         rules.addRule({5,11},45,true,false);
+        rules.addRule({5,11},30,false,true);
         check(roller::keyOf(rules.rules[0])==roller::keyOf(rules.rules[0]),"ключ совпадает сам с собой");
         check(!(roller::keyOf(rules.rules[0])==roller::keyOf(rules.rules[1])),"неточное и точное с тем же составом различаются");
+        check(!(roller::keyOf(rules.rules[0])==roller::keyOf(rules.rules[2])),"состав и состав без дублей различаются");
+        rules.rules[0].through=49;
+        check(roller::keyOf(rules.rules[0])==roller::RuleKey{{5,11,-1,-1},2,false,false},"порог не входит в ключ");
+    }
+    {   // фильтр по дублям: состав с повторами и «без дублей» невыполним, но виден в «Все правила»
+        roller::Rules rules;
+        rules.addRule({5,5},30,false,true);
+        check(!roller::coversDuplicates(rules.rules[0],0),"невыполнимое правило не покрывает ни один пояс");
+        check(!roller::matchesDupFilter(rules.rules[0],2),"и не показывается фильтром «без дублей»");
+        check(roller::matchesDupFilter(rules.rules[0],0),"но видно в «Все правила», чтобы его удалить");
+    }
+    {   // сравнение с готовой группой эквивалентно полному matches
+        roller::Rules rules;
+        rules.addRule({5,11},30,true);
+        const roller::Legacy belt{11,5,11,5};
+        const auto group=roller::groupOf(belt);
+        check(group && rules.matchesGroup(*group,rules.rules[0]),"matchesGroup совпадает с expectations");
+        check(rules.matches(belt,rules.rules[0]),"полный matches согласован");
+        const roller::Legacy other{5,11,5,3};   // третий distinct Legacy — состав уже не тот
+        const auto otherGroup=roller::groupOf(other);
+        check(otherGroup && !rules.matchesGroup(*otherGroup,rules.rules[0]),"другой состав не совпадает");
+        check(otherGroup && !rules.matches(other,rules.rules[0]),"и полный matches согласован");
+        const roller::Legacy sameBelt{5,5,5,11};   // {5,5,5,11} — тот же состав с двумя дублями
+        const auto sameGroup=roller::groupOf(sameBelt);
+        check(sameGroup && rules.matchesGroup(*sameGroup,rules.rules[0]),"тот же состав с другими дублями подходит");
+        check(!rules.matchesGroup(*group,roller::Rule{{5,11,-1,-1},2,false,false}),"matchesGroup отвергает неточное правило");
     }
     {   // число дублей: у точного — 4-size, у неточного — соседние повторы
         roller::Rules rules;
@@ -485,6 +512,15 @@ void testExcludedStillWins() {
     }
 }
 
+void testLower() {
+    check(history::lower("Divine Orb")=="divine orb","латиница в нижний регистр");
+    check(history::lower("БЕЗ ДУБЛЕЙ")=="без дублей","кириллица в нижний регистр");
+    check(history::lower("Ёлка")=="ёлка","Ё переходит в ё");
+    check(history::lower("Группа · 2 дубл.")=="группа · 2 дубл.","смешанный текст и цифры");
+    check(history::lower("")=="","пустая строка");
+    check(history::lower("Sulphur Silver")==history::lower("sULPHUR sILVER"),"регистр не важен при разборе Legacy");
+}
+
 }  // namespace
 
 int main() {
@@ -500,6 +536,7 @@ int main() {
     testUnifiedRuleModel();
     testExcludedStillWins();
     testJournal();
+    testLower();
     std::printf("%d проверок, %d провалов\n",checks,failures);
     return failures==0?0:1;
 }

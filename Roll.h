@@ -76,7 +76,7 @@ constexpr int duplicatesOf(const Rule& rule) {
 constexpr bool coversDuplicates(const Rule& rule,int duplicates) {
     if (!rule.valid() || duplicates<0 || duplicates>3) return false;
     if (rule.exact) return duplicates==4-rule.size;
-    if (rule.noDup) return duplicates==0;
+    if (rule.noDup) return duplicates==0 && duplicatesOf(rule)==0;   // повтор id и «без дублей» несовместимы
     const int repeats=duplicatesOf(rule);
     return duplicates>=repeats && duplicates<=4-rule.size+repeats;
 }
@@ -114,20 +114,24 @@ struct Rules {
         }
         return true;
     }
+    // Точное правило против уже посчитанной группы: groupOf не пересчитывается на каждое правило.
+    // И правило, и группа отсортированы и не содержат повторов, поэтому хватает поэлементного сравнения.
+    constexpr bool matchesGroup(const Group& group,const Rule& rule) const {
+        if (!rule.valid() || !rule.exact) return false;
+        if (rule.size!=4-group.duplicates) return false;
+        for (int i=0;i<rule.size;++i) if (rule.ids[i]!=group.ids[i]) return false;
+        return true;
+    }
     constexpr bool matches(const Legacy& values,const Rule& rule) const {
         if (!rule.valid()) return false;
         const auto group=groupOf(values);
         if (!group) return false;
-        if (rule.exact) {
-            if (rule.size!=4-group->duplicates) return false;
-            for (int i=0;i<rule.size;++i) {
-                bool found=false;
-                for (int j=0;j<rule.size;++j) if (group->ids[j]==rule.ids[i]) { found=true; break; }
-                if (!found) return false;
-            }
-            return true;
-        }
-        return containsAll(values,group->duplicates,rule);
+        return matchesSale(values,*group,rule);
+    }
+    // Один вход на пояс: группа уже посчитана вызывающим.
+    constexpr bool matchesSale(const Legacy& values,const Group& group,const Rule& rule) const {
+        if (!rule.valid()) return false;
+        return rule.exact?matchesGroup(group,rule):containsAll(values,group.duplicates,rule);
     }
     constexpr Result decide(const Legacy& values,int effect=-1) const {
         const auto group=groupOf(values);
@@ -135,7 +139,8 @@ struct Rules {
         for (int id:excluded)
             if (std::find(values.begin(),values.end(),id)!=values.end()) return Roll;
         int through=0;
-        for (const auto& rule:rules) if (matches(values,rule)) through=(std::max)(through,rule.through);
+        for (const auto& rule:rules)
+            if (rule.exact?matchesGroup(*group,rule):matchesSale(values,*group,rule)) through=(std::max)(through,rule.through);
         if (!through) return Keep;
         if (through==50) return Roll;
         if (effect<25 || effect>50) return Unknown;
@@ -268,6 +273,9 @@ static_assert([] {
     if (matchesDupFilter(r.rules[1],2) || matchesDupFilter(r.rules[4],2)) return false;   // дубли обязательны / нет такого состава
     if (!matchesDupFilter(r.rules[4],3) || !matchesDupFilter(r.rules[0],3)) return false;
     if (matchesDupFilter(r.rules[2],3)) return false;                                      // «ровно 1 дубль» его не касается
+    if (!r.addRule({1,1},30,false,true)) return false;                                    // повтор id вместе с «без дублей» невыполним
+    if (coversDuplicates(r.rules[5],0) || matchesDupFilter(r.rules[5],2)) return false;
+    if (!matchesDupFilter(r.rules[5],0)) return false;                                    // в «Все правила» его видно, чтобы удалить
     return true;
 }());
 static_assert([] {

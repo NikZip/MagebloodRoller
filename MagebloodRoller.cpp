@@ -563,8 +563,26 @@ class Roller final : public PluginSDK::Plugin {
         }
         return true;
     }
-    // Копия v1 делается до подмены журнала. Непустую существующую копию не перезаписываем:
-    // она могла принадлежать другому v1-журналу, и единственные оригиналы тогда потерялись бы.
+    // Копия v1 делается до подмены журнала. Существующая копия годится только если она совпадает
+    // с текущим журналом: чужая или обрезанная копия означала бы потерю единственного оригинала,
+    // поэтому такой журнал не перезаписываем, а просим разобраться вручную.
+    bool sameFile(const std::filesystem::path& a,const std::filesystem::path& b) {
+        std::error_code ec;
+        const auto size=std::filesystem::file_size(a,ec);
+        if (ec || size!=std::filesystem::file_size(b,ec)) return false;
+        std::ifstream left(a,std::ios::binary),right(b,std::ios::binary);
+        if (!left || !right) return false;
+        const std::streamsize step=64*1024;
+        std::string blockLeft,blockRight;
+        while (true) {
+            blockLeft.assign(step, char()); blockRight.assign(step, char());
+            left.read(blockLeft.data(),step);
+            const auto readLeft=left.gcount();
+            right.read(blockRight.data(),step);
+            if (right.gcount()!=readLeft || std::string_view(blockLeft.data(),size_t(readLeft))!=std::string_view(blockRight.data(),size_t(readLeft))) return false;
+            if (readLeft<step) return true;
+        }
+    }
     bool backupJournalV1() {
         auto file=dataFolder/L"journal.tsv";
         auto backup=file;
@@ -573,7 +591,11 @@ class Roller final : public PluginSDK::Plugin {
         if (std::filesystem::exists(backup,ec)) {
             if (ec) { storageError="Не удалось проверить резервную копию журнала"; return false; }
             const auto size=std::filesystem::file_size(backup,ec);
-            if (!ec && size>0) return true;
+            if (!ec && size>0) {
+                if (sameFile(file,backup)) return true;   // копия уже есть и она эта же
+                storageError="Резервная копия журнала journal.tsv.v1.bak не совпадает с текущим журналом. Rules не сохранены — сверьте обе вручную";
+                return false;
+            }
         }
         if (std::filesystem::copy_file(file,backup,std::filesystem::copy_options::overwrite_existing,ec)) return true;
         storageError="Не удалось сделать резервную копию журнала journal.tsv.v1.bak";
@@ -611,6 +633,7 @@ class Roller final : public PluginSDK::Plugin {
         if (!std::filesystem::exists(file,ec)) {
             if (ec) return false;
             rules=Rules{};
+            journalMigrationPending=false;   // журнала нет — мигрировать нечего
             return true;
         }
         std::ifstream in(file,std::ios::binary);
@@ -1161,6 +1184,23 @@ public:
                 conflictPerRule.assign(int(rules.rules.size()),0);
                 sales::saleVerdicts(rules,salePtrs.data(),salePtrs.size(),verdicts,conflictPerRule);
             };
+            auto typeLabel=[&](const roller::Rule& rule){
+                if (!rule.exact) return std::string("состав");
+                const int dup=4-rule.size;
+                return std::string("группа · ")+(dup?std::to_string(dup)+" дубл.":"без дублей");
+            };
+            // поиск ищет по тому же тексту, что и показан в строке
+            auto ruleSearchText=[&](const roller::Rule& rule){
+                return typeLabel(rule)+(rule.noDup?" · без дублей":"")+" · "+describeRule(rule);
+            };
+            // выделение хранит ключи: после любого структурного изменения убираем ключи, которых больше нет
+            auto pruneSelection=[&](){
+                for (auto it=ruleSel.begin();it!=ruleSel.end();) {
+                    bool found=false;
+                    for (const auto& rule:rules.rules) if (roller::keyOf(rule)==*it) { found=true; break; }
+                    if (found) ++it; else it=ruleSel.erase(it);
+                }
+            };
             recomputeVerdicts();
             ImGui::SeparatorText("Всегда исключать");
             for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
@@ -1280,7 +1320,7 @@ public:
                     const auto& rule=rules.rules[i];
                     if (!roller::matchesDupFilter(rule,groupFilter)) continue;
                     if (hideCoveredGroups && sales::ruleCovered(rules,rule)) continue;
-                    if (!matchesQuery(tokens,describeRule(rule)+(rule.noDup?" без дублей":""))) continue;
+                    if (!matchesQuery(tokens,ruleSearchText(rule))) continue;
                     order.push_back(i);
                 }
             }
@@ -1290,11 +1330,6 @@ public:
             if (hideCoveredGroups) ImGui::TextDisabled("Скрытые правила продолжают действовать");
             std::vector<int> toRemove;
             bool dirty=false;
-            auto typeLabel=[&](const roller::Rule& rule){
-                if (!rule.exact) return std::string("состав");
-                const int dup=4-rule.size;
-                return std::string("группа · ")+(dup?std::to_string(dup)+" дубл.":"без дублей");
-            };
             ImGui::PushID("rulesTable");
             if (ImGui::BeginTable("rulesTable",7,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_ScrollY,ImVec2(0,420.0f))) {
                 ImGui::TableSetupScrollFreeze(0,1);
@@ -1382,7 +1417,8 @@ public:
                 ImGui::EndTable();
             }
             ImGui::PopID();
-            if (dirty) saveJournal();
+            // порог меняли в таблице: вердикты продаж должны соответствовать новым порогам в этом же кадре
+            if (dirty) { saveJournal(); recomputeVerdicts(); }
             if (!toRemove.empty()) {
                 for (int i:toRemove) {
                     const auto key=roller::keyOf(rules.rules[i]);
@@ -1430,8 +1466,7 @@ public:
             ImGui::PopStyleColor();
             ImGui::PopID();
             if (saleFilter && filterRule>=0) {
-                const auto& owner=rules.rules[filterRule];
-                std::string filterLabel=typeLabel(owner)+" · "+describeRule(owner)+(owner.noDup?" · без дублей":"");
+                const std::string filterLabel=ruleSearchText(rules.rules[filterRule]);
                 ImGui::TextColored(red,"фильтр по правилу: %s",filterLabel.c_str());
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Сбросить##salefilter")) saleFilter.reset();
@@ -1466,7 +1501,7 @@ public:
                         } else {
                             ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.6f,0.13f,0.13f,1.0f));
                             if (ImGui::SmallButton("Удалить правила состава##fix")) {
-                                if (sales::dropRulesForSale(rules,*sale)) { saveJournal(); recomputeVerdicts(); }
+                                if (sales::dropRulesForSale(rules,*sale)) { pruneSelection(); saveJournal(); recomputeVerdicts(); }
                             }
                             ImGui::PopStyleColor();
                         }
@@ -1531,7 +1566,7 @@ public:
                     if (belt.eligible && result!=roller::Unknown) {
                         auto group=groupOf(belt.values);
                         auto it=std::ranges::find_if(rules.rules,[&](const auto& rule){
-                            return group && rule.exact && rules.matches(belt.values,rule); });
+                            return group && rules.matchesGroup(*group,rule); });
                         if (it!=rules.rules.end()) {
                             if (threshold(it->through)) saveJournal();
                         } else if (belt.effect>=25 && belt.effect<=50) {
@@ -1563,7 +1598,7 @@ public:
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("История")) {
-            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Куки нужны при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → значения POESESSID и cf_clearance вносятся в отдельные поля (или скопируйте всю строку Cookie и нажмите «Из буфера» — она разложит по полям). Хранятся зашифрованными (DPAPI) в %APPDATA%\\MagebloodReroller\\session.dp и cfclearance.dp.");
+            ImGui::TextWrapped("Учёт проданных Mageblood из истории trade-сайта pathofexile2.com. Куки нужны при первом запуске и когда истечёт: F12 → Application → Cookies → https://pathofexile2.com → значения POESESSID и cf_clearance вносятся в отдельные поля (или скопируйте всю строку Cookie и нажмите «Из буфера» — она разложит по полям). Хранятся зашифрованными (DPAPI) в %%APPDATA%%\\MagebloodReroller\\session.dp и cfclearance.dp.");
             ImGui::SetNextItemWidth(320.0f);
             ImGui::InputText("POESESSID##session",essidInput,sizeof(essidInput),ImGuiInputTextFlags_Password);
             ImGui::SetNextItemWidth(320.0f);
@@ -1574,9 +1609,14 @@ public:
             if (ImGui::Button("Из буфера##cookie")) {
                 std::string poe,cf;
                 if (readClipboardCookie(poe,cf)) {
-                    memcpy(essidInput,poe.c_str(),poe.size()+1);
-                    memcpy(cfInput,cf.c_str(),cf.size()+1);
-                    sessionStatus="Куки взяты из буфера — нажмите «Сохранить сессию»";
+                    // длина проверяется до копирования: буферы фиксированные
+                    if (poe.size()>=sizeof(essidInput) || cf.size()>=sizeof(cfInput)) {
+                        sessionStatus="Строка Cookie из буфера длиннее полей — внесите куки вручную";
+                    } else {
+                        memcpy(essidInput,poe.c_str(),poe.size()+1);
+                        memcpy(cfInput,cf.c_str(),cf.size()+1);
+                        sessionStatus="Куки взяты из буфера — нажмите «Сохранить сессию»";
+                    }
                 } else {
                     sessionStatus="В буфере нет POESESSID/cf_clearance — скопируйте их с pathofexile2.com";
                 }
@@ -1635,7 +1675,7 @@ public:
             ImGui::Separator();
             ImGui::TextUnformatted("Синхронизация продаж между друзьями (Firebase)");
             if (account.uid.empty()) {
-                ImGui::TextWrapped("Каждый участник получает учётную запись Firebase (email и пароль) и Web API key проекта magebloodselled. Данные хранятся зашифрованными (DPAPI) в %APPDATA%\\MagebloodReroller\\firebase.dp.");
+                ImGui::TextWrapped("Каждый участник получает учётную запись Firebase (email и пароль) и Web API key проекта magebloodselled. Данные хранятся зашифрованными (DPAPI) в %%APPDATA%%\\MagebloodReroller\\firebase.dp.");
                 ImGui::SetNextItemWidth(320.0f);
                 ImGui::InputText("Web API Key##fbkey",fbKey,sizeof(fbKey),ImGuiInputTextFlags_Password);
                 ImGui::SetNextItemWidth(320.0f);
