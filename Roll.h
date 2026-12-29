@@ -44,6 +44,7 @@ struct Rule {
     bool exact=false;
     bool noDup=false;   // осмысленно только при exact=false
     int through=50;
+    unsigned changed=0;   // unix-секунды последней явной правки, 0 = неизвестно; в RuleKey не входит
     constexpr bool valid() const {
         if (size<1 || size>4) return false;
         for (int i=0;i<size;++i) if (ids[i]<0 || ids[i]>65535) return false;

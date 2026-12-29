@@ -487,13 +487,64 @@ void testJournal() {
         check(!fromV2.legacy,"журнал v2 не требует миграции");
         check(fromV1.rules.excluded==fromV2.rules.excluded,"исключения v1 и v2 совпали");
         check(fromV1.rules.rules==fromV2.rules.rules,"правила v1 и v2 совпали");
-        check(journal::serialize(fromV1.rules)==v2,"перезапись v1 даёт ровно тот же v2-текст");
+        // перезапись всегда v3: те же пять правил с нулевым changed, текст детерминирован
+        const std::string v3="MagebloodRoller journal 3\n"
+            "excluded\t9\n"
+            "rule\t5,9,11,14\t50\t1\t0\t0\n"
+            "rule\t13\t50\t1\t0\t0\n"
+            "rule\t5,11\t50\t1\t0\t0\n"
+            "rule\t5,11\t30\t0\t0\t0\n"
+            "rule\t13,13\t40\t0\t1\t0\n";
+        check(journal::serialize(fromV1.rules)==v3,"перезапись v1 даёт ровно ожидаемый v3-текст");
+        check(journal::serialize(fromV2.rules)==v3,"перезапись v2 даёт тот же v3-текст");
     }
     {   // перестановка id внутри строки не создаёт новое правило
         journal::LoadResult a,b; std::string error;
         parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t11,5\t40\t1\t0\n",a,error);
         parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t40\t1\t0\n",b,error);
         check(a.rules.rules==b.rules.rules,"перестановка id канонизируется");
+    }
+    {   // v3: колонка changed, чтение v1/v2/v3
+        journal::LoadResult loaded; std::string error;
+        check(parseJournal("MagebloodRoller journal 3\nexcluded\t9\nrule\t5,11\t30\t0\t0\t1735478400\n",loaded,error),
+              "v3 читается");
+        check(loaded.rules.rules.size()==1 && loaded.rules.rules[0].changed==1735478400u,"changed разобран");
+        check(!loaded.legacy && loaded.v3,"v3 не требует миграции");
+
+        check(parseJournal("MagebloodRoller journal 3\nexcluded\t9\nrule\t5,11\t30\t0\t0\n",loaded,error),
+              "строка правила без changed принимается");
+        check(loaded.rules.rules[0].changed==0,"без колонки changed равен нулю");
+        check(loaded.v3,"пропуск changed не меняет версию журнала");
+
+        check(parseJournal("MagebloodRoller journal 3\nexcluded\t9\nrule\t5,11\t30\t0\t0\t4294967295\n",loaded,error),
+              "changed на границе unsigned принимается");
+        check(loaded.rules.rules[0].changed==4294967295u,"граничное changed сохранено");
+        check(!parseJournal("MagebloodRoller journal 3\nexcluded\t9\nrule\t5,11\t30\t0\t0\t4294967296\n",loaded,error),
+              "changed вне unsigned отклоняется");
+        check(!parseJournal("MagebloodRoller journal 3\nexcluded\t9\nrule\t5,11\t30\t0\t0\tx\n",loaded,error),
+              "нечисловой changed отклоняется");
+        check(!parseJournal("MagebloodRoller journal 3\nexcluded\t9\nmystery\t1\n",loaded,error),
+              "v3 отклоняет неизвестную строку");
+        check(!parseJournal("MagebloodRoller journal 3\nexcluded\t9\nrule\t5,11\t30\t0\t0\t0\textra\n",loaded,error),
+              "седьмое поле отклоняется");
+        check(!parseJournal("MagebloodRoller journal 3\nexcluded\t9\ngroup\t5,11\n",loaded,error),
+              "строка v1 под заголовком v3 отклоняется");
+    }
+    {   // v2 и v1 читаются, changed у всех нулевой
+        journal::LoadResult a,b; std::string error;
+        check(parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t30\t0\t0\n",a,error),"v2 читается в 0.7.9");
+        check(a.rules.rules.size()==1 && a.rules.rules[0].changed==0,"у правила из v2 changed нулевой");
+        check(!a.legacy && !a.v3,"v2 не помечен как v1 и не как v3");
+        check(parseJournal("MagebloodRoller journal 1\nexcluded\t9\ncombo\t5,11\t30\n",b,error),"v1 читается в 0.7.9");
+        check(b.legacy,"v1 помечен как требующий копии");
+        check(!b.v3,"v1 не помечен как v3");
+    }
+    {   // перезапись всегда v3
+        roller::Rules rules;
+        rules.addRule({5,11},30,false,false);
+        const std::string text=journal::serialize(rules);
+        check(text.starts_with("MagebloodRoller journal 3\n"),"запись всегда v3");
+        check(text.find("rule\t5,11\t30\t0\t0\t0\n")!=std::string::npos,"новая строка заканчивается нулевым changed");
     }
 }
 
