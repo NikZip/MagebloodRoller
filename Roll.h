@@ -92,6 +92,32 @@ constexpr bool matchesDupFilter(const Rule& rule,int filter) {
     }
     return coversDuplicates(rule,filter-2);
 }
+// Порядок отображения списка правил. Сам rules.rules не переставляется: индексы нужны SaleVerdict.
+enum RuleSort : int { RuleSortByChanged=0, RuleSortByConflicts=1 };
+// out получает индексы правил в порядке отображения. Нулевая метка изменения держит порядок журнала,
+// ненулевые идут сверху по убыванию, при равных метках больший индекс выше.
+inline void orderRules(const std::vector<Rule>& rules,const std::vector<int>& conflicts,int sort,std::vector<int>& out) {
+    out.clear();
+    const size_t count=rules.size();
+    if (sort==RuleSortByConflicts && conflicts.size()!=count) return;
+    out.reserve(count);
+    for (size_t i=0;i<count;++i) out.push_back(int(i));
+    auto rank=[&](int index){ return sort==RuleSortByConflicts?conflicts[size_t(index)]:int(rules[size_t(index)].changed); };
+    // нулевой ранг держит порядок журнала, ненулевые равенства — больший индекс выше
+    auto before=[&](int left,int right){
+        const int a=rank(left),b=rank(right);
+        if (a!=b) return a>b;
+        if (a==0) return left<right;
+        return left>right;
+    };
+    // сортировка вставками: std::sort на vector MSVC не считает в constexpr-контексте
+    for (size_t i=1;i<out.size();++i) {
+        const int value=out[i];
+        size_t j=i;
+        while (j>0 && before(value,out[j-1])) { out[j]=out[j-1]; --j; }
+        out[j]=value;
+    }
+}
 struct Rules {
     std::vector<int> excluded{9,10,14};
     std::vector<Rule> rules;

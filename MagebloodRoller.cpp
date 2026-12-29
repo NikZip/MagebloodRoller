@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cwctype>
 #include <fstream>
 #include <iomanip>
@@ -111,30 +112,18 @@ std::string describeLegacy(const Legacy& values) { return describeValues(values.
 std::string describeSorted(const Legacy& values) { auto sorted=combination(values); return describeLegacy(sorted); }
 std::string describeRule(const roller::Rule& rule) { return describeValues(rule.ids.data(),rule.size); }
 
-int duplicateCount(const roller::Rule& rule) { return roller::duplicatesOf(rule); }
 
-template<class T>
-std::vector<int> ruleOrder(const std::vector<T>& rules,int sort,int filter) {
-    std::vector<int> order;
-    order.reserve(rules.size());
-    for (int i=0;i<int(rules.size());++i) {
-        int n=duplicateCount(rules[i]);
-        if (filter==0 || (filter==1 && n>0) || n==filter-2) order.push_back(i);
-    }
-    if (sort) std::ranges::sort(order,[&](int a,int b) {
-        const auto& left=rules[a];
-        const auto& right=rules[b];
-        int x=duplicateCount(left),y=duplicateCount(right);
-        if (x!=y && sort!=3) return sort==1?x>y:x<y;
-        for (int i=0;i<4;++i) {
-            int l=left.ids[i],r=right.ids[i];
-            if (l==r) continue;
-            if (l<0 || r<0 || nameOf(l)==nameOf(r)) return l<r;
-            return nameOf(l)<nameOf(r);
-        }
-        return false;
-    });
-    return order;
+
+// Метка изменения правила: нулевая означает «неизвестно», порядок журнала её не двигает.
+std::string relativeTime(unsigned stamp) {
+    if (!stamp) return "—";
+    const unsigned now=unsigned(std::time(nullptr));
+    const unsigned ago=now>stamp?now-stamp:0;
+    if (ago<60) return "только что";
+    if (ago<3600) return std::to_string(ago/60)+" мин назад";
+    if (ago<86400) return std::to_string(ago/3600)+" ч назад";
+    if (ago<86400u*30) return std::to_string(ago/86400)+" дн назад";
+    return std::to_string(ago/(86400u*30))+" мес назад";
 }
 
 bool parseLegacyKey(const std::string& text,Legacy& out) {
@@ -1272,7 +1261,7 @@ public:
             ImGui::SameLine();
             ImGui::Checkbox("Скрывать покрытыми",&hideCoveredGroups);
             ImGui::SetNextItemWidth(235.0f);
-            ImGui::Combo("Сортировка",&groupSort,"По порядку добавления\0Больше дублей сначала\0Без дублей сначала\0По комбинации (A–Z)\0");
+            ImGui::Combo("Сортировка",&groupSort,"По изменению — свежие сверху\0По конфликтам продаж\0");
             if (!ruleSel.empty()) {
                 ImGui::Text("Выбрано: %d",int(ruleSel.size()));
                 ImGui::SameLine();
@@ -1303,7 +1292,10 @@ public:
             std::vector<int> order;
             {
                 auto tokens=queryTokens(ruleSearch);
-                for (int i:ruleOrder(rules.rules,groupSort,0)) {
+                // сортировка идёт по полному списку правил: filter и поиск сужают уже готовый порядок
+                std::vector<int> sorted;
+                roller::orderRules(rules.rules,conflictPerRule,groupSort,sorted);
+                for (int i:sorted) {
                     const auto& rule=rules.rules[i];
                     if (!roller::matchesDupFilter(rule,groupFilter)) continue;
                     if (hideCoveredGroups && sales::ruleCovered(rules,rule)) continue;
@@ -1321,7 +1313,7 @@ public:
             if (ImGui::BeginTable("rulesTable",7,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_ScrollY,ImVec2(0,420.0f))) {
                 ImGui::TableSetupScrollFreeze(0,1);
                 ImGui::TableSetupColumn("##sel",ImGuiTableColumnFlags_WidthFixed,26.0f);
-                ImGui::TableSetupColumn("№",ImGuiTableColumnFlags_WidthFixed,36.0f);
+                ImGui::TableSetupColumn("Изменено",ImGuiTableColumnFlags_WidthFixed,92.0f);
                 ImGui::TableSetupColumn("Состав",ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("Тип",ImGuiTableColumnFlags_WidthFixed,120.0f);
                 ImGui::TableSetupColumn("Порог",ImGuiTableColumnFlags_WidthFixed,110.0f);
@@ -1353,7 +1345,7 @@ public:
                         }
                     }
                 }
-                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted("№");
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted("Изменено");
                 ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted("Состав");
                 ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted("Тип");
                 ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted("Порог");
@@ -1382,7 +1374,10 @@ public:
                                 if (*it==key) { ruleSel.erase(it); break; }
                         }
                     }
-                    ImGui::TableSetColumnIndex(1); ImGui::Text("%d",i+1);
+                    const std::string changedText=relativeTime(rule.changed);
+                    ImGui::TableSetColumnIndex(1);
+                    if (rule.changed) ImGui::TextUnformatted(changedText.c_str());
+                    else ImGui::TextDisabled("—");
                     ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(describeRule(rule).c_str());
                     ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(typeLabel(rule).c_str());
                     if (rule.noDup) { ImGui::SameLine(); ImGui::TextColored(red,"без дублей"); }

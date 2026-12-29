@@ -548,6 +548,38 @@ void testJournal() {
     }
 }
 
+void testRuleOrder() {
+    roller::Rules rules;
+    for (int i=0;i<5;++i) rules.addRule({1+i,10+i},30,false,false);
+    for (size_t i=0;i<rules.rules.size();++i) rules.rules[i].changed=i==1?200u:(i==3?100u:0u);
+    std::vector<int> conflicts(rules.rules.size(),0),out;
+
+    roller::orderRules(rules.rules,conflicts,roller::RuleSortByChanged,out);
+    // nonzero сверху по убыванию changed, нулевые держат порядок списка
+    check((out==std::vector<int>{1,3,0,2,4}),"по изменению: свежие сверху, нулевые в порядке списка");
+
+    conflicts[2]=3; conflicts[0]=1;
+    roller::orderRules(rules.rules,conflicts,roller::RuleSortByConflicts,out);
+    check(out.front()==2,"по конфликтам: максимум сверху");
+    check(out.back()==4,"по конфликтам: нули уходят вниз в порядке списка");
+    check((out==std::vector<int>{2,0,1,3,4}),"по конфликтам: порядок выведен полностью");
+
+    // все нулевые — порядок списка не разворачивается
+    for (auto& r:rules.rules) r.changed=0;
+    roller::orderRules(rules.rules,conflicts,roller::RuleSortByChanged,out);
+    check((out==std::vector<int>{0,1,2,3,4}),"все changed нулевые — порядок журнала сохранён");
+
+    // равные ненулевые метки: больший индекс выше
+    rules.rules[0].changed=500; rules.rules[2].changed=500;
+    roller::orderRules(rules.rules,conflicts,roller::RuleSortByChanged,out);
+    check((out==std::vector<int>{2,0,1,3,4}),"при равных метках больший индекс выше");
+
+    // индекс вне диапазона conflicts — отказ, порядок не выдаётся
+    std::vector<int> shortConflicts(2,0); out.assign(9,7);
+    roller::orderRules(rules.rules,shortConflicts,roller::RuleSortByConflicts,out);
+    check(out.empty(),"несовпадение размеров conflicts отклоняется");
+}
+
 void testExcludedStillWins() {
     {   // Ruby и Topaz по умолчанию исключены: пояс с ними рероллится всегда
         auto rules=rulesWithoutExcluded();
@@ -622,6 +654,7 @@ int main() {
     testSalesVerdicts();
     testUnifiedRuleModel();
     testExcludedStillWins();
+    testRuleOrder();
     testJournal();
     testJournalFiles();
     testLower();
