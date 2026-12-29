@@ -49,7 +49,7 @@ inline std::wstring encode(std::string_view s) {
 struct Reply {
     std::vector<std::string> leagues;
     std::optional<double> amount;
-    std::string error;
+    std::string error,details;
     unsigned delay=4000,found=0;
     bool offline=false,rate=false;
     uint64_t elapsed=0;
@@ -105,21 +105,27 @@ struct Client {
         return json;
     }
 };
-inline std::optional<double> cheapest(const Array& rows) {
+inline std::optional<double> cheapest(const Array& rows,std::string* details=nullptr) {
     std::optional<double> best;
+    auto note=[&](const std::string& reason) { if (details) *details+=" "+reason; };
     for (const auto& row:rows) {
-        if (row.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+        if (row.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) { note("invalid"); continue; }
         auto entry=row.GetObject();
-        if (entry.GetNamedBoolean(L"gone",false)) continue;
-        auto price=entry.GetNamedObject(L"listing").GetNamedObject(L"price",nullptr);
-        if (!price || price.GetNamedString(L"currency",L"")!=L"divine") continue;
+        if (entry.GetNamedBoolean(L"gone",false)) { note("gone"); continue; }
+        auto listing=entry.GetNamedObject(L"listing",nullptr);
+        auto price=listing?listing.GetNamedObject(L"price",nullptr):Json{nullptr};
+        if (!price) { note("unpriced"); continue; }
+        auto currency=price.GetNamedString(L"currency",L"");
+        if (currency!=L"divine") { note("other:"+winrt::to_string(currency)); continue; }
         double v=price.GetNamedNumber(L"amount",0);
-        if (v>0 && std::isfinite(v) && (!best || v<*best)) best=v;
+        if (!(v>0 && std::isfinite(v))) { note("invalid-amount"); continue; }
+        note("divine");
+        if (!best || v<*best) best=v;
     }
     return best;
 }
 inline const std::string& baselineBody() {
-    static const std::string body=R"({"query":{"status":{"option":"securable"},"name":"Mageblood","type":"Utility Belt","stats":[{"type":"and","filters":[]}],"filters":{"trade_filters":{"filters":{"collapse":{"option":"true"},"indexed":{"option":"1day"}},"disabled":false},"type_filters":{"filters":{"category":{"option":"accessory.belt"},"rarity":{"option":"unique"}}},"misc_filters":{"filters":{"mutated":{"option":"false"},"corrupted":{"option":"false"},"mirrored":{"option":"false"},"sanctified":{"option":"false"},"twice_corrupted":{"option":"false"}},"disabled":false}}},"sort":{"price":"asc"}})";
+    static const std::string body=R"({"query":{"status":{"option":"securable"},"name":"Mageblood","type":"Utility Belt","stats":[{"type":"and","filters":[]}],"filters":{"trade_filters":{"filters":{"price":{"option":"divine"},"collapse":{"option":"true"},"indexed":{"option":"1day"}},"disabled":false},"type_filters":{"filters":{"category":{"option":"accessory.belt"},"rarity":{"option":"unique"}}},"misc_filters":{"filters":{"mutated":{"option":"false"},"corrupted":{"option":"false"},"mirrored":{"option":"false"},"sanctified":{"option":"false"},"twice_corrupted":{"option":"false"}},"disabled":false}}},"sort":{"price":"asc"}})";
     return body;
 }
 inline Reply lookup(std::string league,Filter filter,std::string route,const std::string* body=nullptr) {
@@ -148,7 +154,7 @@ inline Reply lookup(std::string league,Filter filter,std::string route,const std
             if (!list.empty()) {
                 auto query=encode(winrt::to_string(search.GetNamedString(L"id")));
                 auto rows=c.request(L"fetch/"+list+L"?query="+query).GetNamedArray(L"result");
-                r.amount=cheapest(rows);
+                r.amount=cheapest(rows,body?&r.details:nullptr);
             }
         }
     } catch (const std::runtime_error& e) { r.error=e.what(); }
@@ -170,7 +176,7 @@ struct Market {
     bool pendingBase=false;
     std::string pendingRoute;
     uint64_t requestId=0;
-    std::string league,error,pendingLeague;
+    std::string league,error,pendingLeague,baseError;
     std::vector<std::string> leagues;
     Filter pending{};
     std::future<Reply> task;
@@ -217,9 +223,11 @@ struct Market {
     void finish(uint64_t now) {
         if (!task.valid() || task.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
         auto r=task.get();
+        const bool noBase=pendingBase && r.error.empty() && (!r.amount || !(*r.amount>0 && *r.amount<1000000));
+        if (noBase) r.error="Нет подходящей цены базы в Divine Orb";
         dbgReply="reply id="+std::to_string(requestId)+" error='"+r.error+"' delay="+std::to_string(r.delay)+
             " offline="+std::to_string(r.offline)+" rate="+std::to_string(r.rate)+" ids="+std::to_string(r.found)+
-            " amount="+(r.amount?std::to_string(*r.amount):"-");
+            " amount="+(r.amount?std::to_string(*r.amount):"-")+r.details;
         if (r.rate) {
             auto& pause=store.get(pendingRoute).pause;
             pause=(std::max)(pause,Budget::now()+(r.delay+999)/1000+1);
@@ -240,7 +248,8 @@ struct Market {
                     base=r.amount;
                     freshBase=base && *base>0 && *base<1000000;
                 }
-                baseNext=now+(error.empty()?600000:r.delay);
+                baseError=error;
+                baseNext=now+(error.empty()?600000u:noBase?(std::max)(60000u,r.delay):r.delay);
             }
             return;
         }
@@ -253,7 +262,7 @@ struct Market {
             }
         } else if (pendingLeague==league) cache.push_back({pending,r.amount,now+600000});
     }
-    void select(std::string value){league=std::move(value);cache.clear();error.clear();base.reset();freshBase=false;baseNext=0;}
+    void select(std::string value){league=std::move(value);cache.clear();error.clear();baseError.clear();base.reset();freshBase=false;baseNext=0;}
     const Quote* find(const Filter& f,uint64_t now) const {
         for (auto& q:cache) if (q.filter==f && now<q.expires) return &q;
         return nullptr;

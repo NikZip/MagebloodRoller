@@ -7,6 +7,7 @@
 #include "Roll.h"
 #include <cctype>
 #include <charconv>
+#include <roapi.h>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -242,12 +243,18 @@ inline bool deserialize(const Json& json,Sale& sale) {
 
 inline std::filesystem::path cacheFile(const std::filesystem::path& dir) { return dir/L"sales_cache.json"; }
 
+struct CacheApartment {
+    CacheApartment() {
+        auto hr=RoInitialize(RO_INIT_MULTITHREADED);
+        if (hr==RPC_E_CHANGED_MODE) hr=RoInitialize(RO_INIT_SINGLETHREADED);
+        winrt::check_hresult(hr);
+    }
+    ~CacheApartment() { RoUninitialize(); }
+};
+
 inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& sales,
                       const std::map<std::string,std::string>& nicks={}) {
-    struct Apartment {
-        Apartment(){winrt::init_apartment();}
-        ~Apartment(){winrt::uninit_apartment();}
-    } apartment;
+    CacheApartment apartment;
     Array rows;
     for (const auto& sale:sales) rows.Append(serialize(sale));
     Json root;
@@ -277,10 +284,7 @@ inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string&
                                    std::map<std::string,std::string>* nicks=nullptr) {
     std::vector<Sale> sales;
     try {
-    struct Apartment {
-        Apartment(){winrt::init_apartment();}
-        ~Apartment(){winrt::uninit_apartment();}
-    } apartment;
+    CacheApartment apartment;
     auto target=cacheFile(dir);
     std::error_code ec;
     if (!std::filesystem::exists(target,ec)) {

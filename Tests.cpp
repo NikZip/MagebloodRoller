@@ -768,6 +768,15 @@ void testFirebase() {
         syncData(r,{}, {"2026-12-29T15:00:00Z",value},send);
         return r;
     };
+    {
+        auto filters=parse(pricing::baselineBody()).GetNamedObject(L"query").GetNamedObject(L"filters").GetNamedObject(L"trade_filters").GetNamedObject(L"filters");
+        check(filters.HasKey(L"price") && filters.GetNamedObject(L"price").GetNamedString(L"option")==L"divine","base search requests divine listings");
+    }
+    {
+        auto rows=pricing::Array::Parse(LR"([{"listing":{"price":{"currency":"chaos","amount":1}}},{"gone":true},{"listing":{}},{"listing":{"price":{"currency":"divine","amount":578}}}])");
+        std::string details;
+        check(pricing::cheapest(rows,&details)==578 && details.find("chaos")!=details.npos && details.find("gone")!=details.npos && details.find("unpriced")!=details.npos,"base diagnostics include rejected listings");
+    }
     pricing::Market market;
     market.pendingLeague=market.league="Standard";
     market.pendingBase=true;
@@ -779,6 +788,12 @@ void testFirebase() {
     market.finish(1000);
     check(market.base==130 && market.baseNext==601000 && market.freshBase,"fresh trade sample");
     check(pricing::needsMarket(false,true,false) && !pricing::needsMarket(false,false,true) && pricing::needsMarket(true,false,true),"background market independent of bag and overlay");
+    market.freshBase=false;
+    std::promise<pricing::Reply> empty;
+    market.task=empty.get_future();
+    empty.set_value({});
+    market.finish(601000);
+    check(market.base==130 && !market.freshBase && market.baseNext==661000 && !market.error.empty(),"empty result retries in one minute without replacing previous price");
     PriceQueue queue;
     queue.offer({"first",120});
     auto first=queue.take();
@@ -826,11 +841,40 @@ void testFirebase() {
     check(sales::summarize(std::vector{sale},r.prices).front().profit==35,"summary uses preceding price");
     sale.base=100;
     check(sales::baseAt(sale,r.prices)==100,"sale base wins");
+    winrt::clear_factory_cache();
     winrt::uninit_apartment();
 }
 
+void testSalesCache() {
+    for (auto mode:{winrt::apartment_type::single_threaded,winrt::apartment_type::multi_threaded}) {
+        auto ok=[mode] {
+            winrt::init_apartment(mode);
+            auto dir=std::filesystem::temp_directory_path()/("sales-roundtrip-"+std::to_string(GetCurrentThreadId()));
+            if (!std::filesystem::create_directory(dir)) return false;
+            bool saved=false;
+            try {
+                history::Sale sale;
+                sale.key="abc"; sale.time="2026-12-29T15:00:00Z"; sale.amount=578; sale.owner="b";
+                history::saveCache(dir,{sale},{{"b","NikZip"}});
+                std::string error;
+                std::map<std::string,std::string> nicks;
+                auto rows=history::loadCache(dir,error,&nicks);
+                saved=error.empty() && rows.size()==1 && rows.front()==sale && nicks["b"]=="NikZip";
+            } catch (const winrt::hresult_error& e) { std::printf("cache HRESULT: %08x\n",unsigned(e.code())); }
+            std::filesystem::remove_all(dir);
+            winrt::clear_factory_cache();
+            winrt::uninit_apartment();
+            return saved;
+        }();
+        check(ok,mode==winrt::apartment_type::single_threaded?"STA cache roundtrip":"MTA cache roundtrip");
+    }
+}
+
 int main() {
-    testFirebase();
+    std::setvbuf(stdout,nullptr,_IONBF,0);
+    try { testSalesCache(); testFirebase(); }
+    catch (const winrt::hresult_error& e) { std::printf("HRESULT %08x %s\n",unsigned(e.code()),winrt::to_string(e.message()).c_str()); return 1; }
+    catch (const std::exception& e) { std::printf("%s\n",e.what()); return 1; }
     testGoldenDigest();
     testBeltTable();
     testDecideMatrix();

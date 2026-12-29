@@ -446,6 +446,16 @@ class Roller final : public PluginSDK::Plugin {
     uint64_t syncNext=0;
     std::string syncStatus;
     char fbKey[160]{},fbEmail[256]{},fbPassword[514]{};
+    bool cacheDirty=false;
+    std::string saveHistory() {
+        cacheDirty=true;
+        try { history::saveCache(dataFolder,historySales,historyNicks); }
+        catch (const winrt::hresult_error& e) { return "sales_cache.json: "+winrt::to_string(e.message()); }
+        catch (const std::exception& e) { return e.what(); }
+        catch (...) { return "Не удалось записать sales_cache.json"; }
+        cacheDirty=false;
+        return {};
+    }
     salesync::PriceQueue priceQueue;
     bool discardSync=false;
     void syncTick(uint64_t now) {
@@ -476,12 +486,9 @@ class Roller final : public PluginSDK::Plugin {
                 const int touched=history::merge(historySales,historyKeys,result.remote);
                 // кэш пишем и когда изменилось только содержимое: merge дополняет уже известные
                 // продажи владельцем и базой, не меняя число записей
-                bool cacheFailed=false;
-                if (touched>0 || nicksChanged) {
-                    try { history::saveCache(dataFolder,historySales,historyNicks); }
-                    catch (...) { cacheFailed=true; }
+                if (touched>0 || nicksChanged || cacheDirty) {
+                    if (auto failure=saveHistory(); !failure.empty()) result.fail(failure);
                 }
-                if (cacheFailed) result.fail("Не удалось записать sales_cache.json");
                 syncStatus="Firebase: продаж "+std::to_string(historySales.size())+", новых "+std::to_string(historySales.size()-before)+
                     ", выгружено "+std::to_string(result.patched)+", ников "+std::to_string(historyNicks.size())+
                     ", цен "+std::to_string(historyPrices.size());
@@ -532,9 +539,8 @@ class Roller final : public PluginSDK::Plugin {
                 for (size_t i=before;i<historySales.size();++i) historySales[i].base=resolveBase(historySales[i]);
                 historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
                 historyNext=now+1200000;
-                try { history::saveCache(dataFolder,historySales,historyNicks); }
-                catch (...) { historyStatus="Не удалось записать sales_cache.json"; }
-                dbgLog("успех: всего "+std::to_string(historySales.size())+", новых +"+std::to_string(historySales.size()-before));
+                if (auto failure=saveHistory(); !failure.empty()) historyStatus=failure;
+                dbgLog(historyStatus);
                 if (!account.uid.empty()) syncNext=0;
             }
         }
@@ -1140,6 +1146,8 @@ public:
             ImGui::SameLine(ImGui::GetWindowContentRegionMax().x-ImGui::CalcTextSize(baseText.c_str()).x+ImGui::GetScrollX());
             ImGui::TextDisabled("%s",baseText.c_str());
         }
+        if ((showPrices || !account.uid.empty()) && !market.baseError.empty())
+            ImGui::TextWrapped("База: %s. Повтор автоматически.",market.baseError.c_str());
         if (!storageError.empty()) ImGui::TextColored(red,"%s",storageError.c_str());
 
         if (ImGui::BeginTabBar("##tabs")) {
@@ -1905,4 +1913,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.8.2","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.8.3","Nik","Automated rerolls with budget controls.")
