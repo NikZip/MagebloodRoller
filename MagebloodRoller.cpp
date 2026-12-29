@@ -379,7 +379,7 @@ class Roller final : public PluginSDK::Plugin {
             float y=it->ScreenValid?it->ScreenY:grid.GridScreenY+it->SlotY*grid.CellSize;
             float w=it->ScreenValid?it->ScreenW:it->Width*grid.CellSize;
             if (!(w>12 && x>=0 && y>=0)) continue;
-            for (bool exact:{false,true}) {
+            if (showPrices) for (bool exact:{false,true}) {
                 auto text=priceLabel(belt,now,exact);
                 auto size=ImGui::CalcTextSize(text.c_str());
                 float scale=(std::min)(1.0f,(w/2-5)/(std::max)(1.0f,size.x));
@@ -1084,9 +1084,9 @@ public:
             if (showPrices && (market.leagues.empty() || (funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid)))
                 market.update(belts,rules,now);
         }
-        if (showPrices && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
+        if ((showPrices || !historySales.empty()) && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
     }
-    bool WantsOverlay() const override { return showPrices || phase!=Idle || GetTickCount64()<noticeUntil; }
+    bool WantsOverlay() const override { return showPrices || !historySales.empty() || phase!=Idle || GetTickCount64()<noticeUntil; }
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
@@ -1876,4 +1876,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.7.9","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.8.0","Nik","Automated rerolls with budget controls.")
