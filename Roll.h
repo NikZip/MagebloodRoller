@@ -71,6 +71,25 @@ constexpr int duplicatesOf(const Rule& rule) {
     for (int i=1;i<rule.size;++i) if (rule.ids[i]==rule.ids[i-1]) ++count;
     return count;
 }
+// Какие количества дублей пояса правило в принципе может перекрыть.
+// Точное — только свой состав; «без дублей» — только 0; составу нужны от повторов в его id до 4-size+повторы слотов.
+constexpr bool coversDuplicates(const Rule& rule,int duplicates) {
+    if (!rule.valid() || duplicates<0 || duplicates>3) return false;
+    if (rule.exact) return duplicates==4-rule.size;
+    if (rule.noDup) return duplicates==0;
+    const int repeats=duplicatesOf(rule);
+    return duplicates>=repeats && duplicates<=4-rule.size+repeats;
+}
+// Фильтр списка по числу дублей: 0 — все, 1 — «только с дублями», N+2 — «ровно N дублей».
+constexpr bool matchesDupFilter(const Rule& rule,int filter) {
+    if (!rule.valid()) return false;
+    if (filter<=0) return true;
+    if (filter==1) {
+        if (rule.noDup) return false;
+        return !coversDuplicates(rule,0) || coversDuplicates(rule,1);
+    }
+    return coversDuplicates(rule,filter-2);
+}
 struct Rules {
     std::vector<int> excluded{9,10,14};
     std::vector<Rule> rules;
@@ -230,6 +249,27 @@ static_assert([] {
 static_assert(source(Bag,0,1,0,0)==-1 && source(Stash,1,2,0,1)==Stash);
 static_assert(source(Both,1,1,1,0)==Stash && source(Both,1,0,1,0)==Bag && source(Both,0,1,1,0)==Stash);
 static_assert(source(Both,1,1,2,2)==-1);
+// (m) фильтр по дублям: диапазон слотов, которые правило может перекрыть
+static_assert([] {
+    Rules r;
+    if (!r.addRule({1,2},50)) return false;                    // состав без повторов: 0..2 дубля
+    if (!coversDuplicates(r.rules[0],0) || !coversDuplicates(r.rules[0],2) || coversDuplicates(r.rules[0],3)) return false;
+    if (!r.addRule({1,1},50)) return false;                    // один повтор: 1..3 дубля
+    if (coversDuplicates(r.rules[1],0) || !coversDuplicates(r.rules[1],1) || !coversDuplicates(r.rules[1],3)) return false;
+    if (!r.addRule({1,1,2,2},50)) return false;                // два повтора на 4 слотах: только 2 дубля
+    if (!coversDuplicates(r.rules[2],2) || coversDuplicates(r.rules[2],1) || coversDuplicates(r.rules[2],3)) return false;
+    if (!r.addRule({1,2},50,false,true)) return false;         // «без дублей»: только 0
+    if (!coversDuplicates(r.rules[3],0) || coversDuplicates(r.rules[3],1)) return false;
+    if (!r.addRule({1,2,3},50,true)) return false;             // точное правило {1,2,3}: ровно 1 дубль
+    if (!coversDuplicates(r.rules[4],1) || coversDuplicates(r.rules[4],0) || coversDuplicates(r.rules[4],2)) return false;
+    // фильтр списка: 1 — «только с дублями», 2 — «без дублей», 3 — «ровно 1 дубль»
+    if (!matchesDupFilter(r.rules[0],1) || !matchesDupFilter(r.rules[1],1)) return false;
+    if (!matchesDupFilter(r.rules[3],2) || !matchesDupFilter(r.rules[0],2)) return false;
+    if (matchesDupFilter(r.rules[1],2) || matchesDupFilter(r.rules[4],2)) return false;   // дубли обязательны / нет такого состава
+    if (!matchesDupFilter(r.rules[4],3) || !matchesDupFilter(r.rules[0],3)) return false;
+    if (matchesDupFilter(r.rules[2],3)) return false;                                      // «ровно 1 дубль» его не касается
+    return true;
+}());
 static_assert([] {
     RollReceipt receipt;
     constexpr Legacy bad{10,3,14,13}, good{5,3,13,3};
