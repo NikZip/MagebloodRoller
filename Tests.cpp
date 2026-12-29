@@ -66,6 +66,63 @@ history::Sale saleOf(const Belt& belt,int effect) {
     return sale;
 }
 
+// Корпус решений кора: то же самое должно возвращаться и после слияния сущностей правил.
+// Снят до рефактора одноразовой программой (tmp/golden-digest.cpp), comparisons=2152960.
+constexpr unsigned long long kGoldenDigest=0x794c29ad9d0064cdULL;
+constexpr int kGoldenAlphabet[]={5,9,11,13};
+
+struct RuleSpec { std::vector<int> ids; bool exact; bool noDup; int through; };
+
+std::vector<RuleSpec> goldenSpecs() {
+    std::vector<RuleSpec> out;
+    for (int mask=1;mask<16;++mask) {           // точные: все непустые подмножества алфавита
+        std::vector<int> ids;
+        for (int i=0;i<4;++i) if (mask&(1<<i)) ids.push_back(kGoldenAlphabet[i]);
+        for (int through:{30,50}) out.push_back({ids,true,false,through});
+    }
+    for (int a=0;a<4;++a) for (int b=a;b<4;++b)   // неточные: мультимножества 2-4, с noDup и без
+        for (int through:{30,50})
+            for (bool noDup:{false,true}) {
+                out.push_back({{kGoldenAlphabet[a],kGoldenAlphabet[b]},false,noDup,through});
+                for (int c=b;c<4;++c) {
+                    out.push_back({{kGoldenAlphabet[a],kGoldenAlphabet[b],kGoldenAlphabet[c]},false,noDup,through});
+                    for (int d=c;d<4;++d)
+                        out.push_back({{kGoldenAlphabet[a],kGoldenAlphabet[b],kGoldenAlphabet[c],kGoldenAlphabet[d]},false,noDup,through});
+                }
+            }
+    return out;
+}
+
+roller::Legacy goldenShape(const std::vector<int>& ids) {
+    roller::Legacy values{};
+    values.fill(ids.front());
+    for (int i=0;i<int(ids.size());++i) values[i]=ids[i];
+    return values;
+}
+
+unsigned long long goldenDigest() {
+    unsigned long long digest=14695981039346656037ULL;
+    for (const RuleSpec& spec:goldenSpecs()) {
+        roller::Rules rules;
+        rules.excluded.clear();
+        if (spec.exact) rules.excludeGroup(goldenShape(spec.ids),spec.through);
+        else rules.addCombination(spec.ids,spec.through,spec.noDup);
+        for (int a=0;a<4;++a) for (int b=0;b<4;++b) for (int c=0;c<4;++c) for (int d=0;d<4;++d) {
+            const roller::Legacy values{kGoldenAlphabet[a],kGoldenAlphabet[b],kGoldenAlphabet[c],kGoldenAlphabet[d]};
+            for (int e=-1;e<=51;++e) {
+                if (e>=0 && e<24) continue;      // те же эффекты, что в одноразовой программе: -1, 24, 25..51
+                const int value=static_cast<int>(rules.decide(values,e));
+                digest=(digest^static_cast<unsigned long long>(value))*1099511628211ULL;
+            }
+        }
+    }
+    return digest;
+}
+
+void testGoldenDigest() {
+    check(goldenDigest()==kGoldenDigest,"решения кора совпадают с golden-дайджестом, снятым до слияния правил");
+}
+
 void testBeltTable() {
     for (const Belt& belt:kBelts) {
         const auto group=roller::groupOf(belt.ids);
@@ -285,6 +342,7 @@ void testExcludedStillWins() {
 }  // namespace
 
 int main() {
+    testGoldenDigest();
     testBeltTable();
     testDecideMatrix();
     testOracle();
