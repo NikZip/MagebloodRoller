@@ -1,5 +1,6 @@
 // Поведенческие тесты логики без UI. Сборка и запуск: tests.cmd
 // Пояса и пороги — из реальных сценариев редактирования правил «без дублей».
+#include "Journal.h"
 #include "Roll.h"
 #include "SalesRules.h"
 
@@ -321,6 +322,44 @@ void testSalesVerdicts() {
     }
 }
 
+void testJournal() {
+    {   // round-trip: правила переживают запись и чтение
+        roller::Rules source;
+        source.excluded={9,10};
+        source.excludeGroup({5,5,11,11},40);
+        source.excludeGroup({5,11,9,14},50);
+        source.addCombination({5,11},30,false);
+        source.addCombination({5,11},30,true);
+        roller::Rules loaded;
+        std::string error;
+        check(journal::parse(journal::serialize(source),loaded,error),"журнал читается после записи");
+        check(error.empty(),"ошибки при разборе нет");
+        check(loaded.excluded==source.excluded,"исключения совпали");
+        check(loaded.groups==source.groups,"группы совпали");
+        check(loaded.combinations==source.combinations,"сочетания совпали");
+    }
+    {   // заголовок
+        roller::Rules loaded; std::string error;
+        check(!journal::parse("",loaded,error),"пустой текст отклоняется");
+        check(!journal::parse("MagebloodRoller journal 0\nexcluded\t9\n",loaded,error),"чужой заголовок отклоняется");
+    }
+    {   // пороги
+        roller::Rules loaded; std::string error;
+        check(!journal::parse("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t24\n",loaded,error),"порог 24 отклоняется");
+        check(!journal::parse("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t51\n",loaded,error),"порог 51 отклоняется");
+        check(journal::parse("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t25\n",loaded,error),"порог 25 принимается");
+    }
+    {   // excluded ровно один
+        roller::Rules loaded; std::string error;
+        check(!journal::parse("MagebloodRoller journal 1\nexcluded\t9\nexcluded\t10\n",loaded,error),"вторая строка excluded отклоняется");
+        check(journal::parse("MagebloodRoller journal 1\nexcluded\t\n",loaded,error),"пустой список исключений принимается");
+    }
+    {   // неизвестный тип строки сегодня пропускается молча — фиксируем поведение
+        roller::Rules loaded; std::string error;
+        check(journal::parse("MagebloodRoller journal 1\nexcluded\t9\nmystery\t1,2\n",loaded,error),"неизвестная строка пропускается");
+    }
+}
+
 void testExcludedStillWins() {
     {   // Ruby и Topaz по умолчанию исключены: пояс с ними рероллится всегда
         auto rules=rulesWithoutExcluded();
@@ -352,6 +391,7 @@ int main() {
     testCoverageCount();
     testSalesVerdicts();
     testExcludedStillWins();
+    testJournal();
     std::printf("%d проверок, %d провалов\n",checks,failures);
     return failures==0?0:1;
 }

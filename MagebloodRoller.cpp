@@ -1,5 +1,6 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
+#include "Journal.h"
 #include "Roll.h"
 #include "SalesRules.h"
 #include "Trade.h"
@@ -139,38 +140,6 @@ std::vector<int> ruleOrder(const std::vector<Rule>& rules,int sort,int filter) {
     return order;
 }
 
-std::vector<std::string> splitTabs(const std::string& line) {
-    std::vector<std::string> parts;
-    size_t start=0;
-    while (true) {
-        auto pos=line.find('\t',start);
-        if (pos==std::string::npos) { parts.push_back(line.substr(start)); break; }
-        parts.push_back(line.substr(start,pos-start));
-        start=pos+1;
-    }
-    return parts;
-}
-bool parseInteger(const std::string& text,int& value) {
-    if (text.empty()) return false;
-    int parsed=0;
-    auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),parsed);
-    if (ec!=std::errc{} || end!=text.data()+text.size() || parsed<0 || parsed>65535) return false;
-    value=parsed;
-    return true;
-}
-bool parseIdList(const std::string& text,std::vector<int>& ids) {
-    ids.clear();
-    if (text.empty()) return true;
-    if (text.front()==',' || text.back()==',') return false;
-    std::stringstream stream(text);
-    std::string item;
-    while (std::getline(stream,item,',')) {
-        int id=0;
-        if (!parseInteger(item,id)) return false;
-        ids.push_back(id);
-    }
-    return true;
-}
 bool parseLegacyKey(const std::string& text,Legacy& out) {
     std::vector<int> ids;
     if (!parseIdList(text,ids) || ids.size()!=4) return false;
@@ -607,29 +576,15 @@ class Roller final : public PluginSDK::Plugin {
         if (ec) { storageError="Не удалось сохранить правила и журнал"; return; }
         auto temp=file;
         temp+=L".tmp";
-        std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-        if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
-        auto writeIds=[&](const int* ids,int count) {
-            out<<'\t';
-            for (int i=0;i<count;++i) { if (i) out<<','; out<<ids[i]; }
-        };
-        out<<"MagebloodRoller journal 1\n";
-        out<<"excluded";
-        writeIds(rules.excluded.data(),int(rules.excluded.size()));
-        out<<'\n';
-        for (auto& group:rules.groups) {
-            out<<"group"; writeIds(group.ids.data(),4-group.duplicates);
-            if (group.through!=50) out<<'\t'<<group.through;
-            out<<'\n';
+        {
+            std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+            if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
+            const std::string text=journal::serialize(rules);
+            out.write(text.data(),std::streamsize(text.size()));
+            out.close();
+            if (!out) { storageError="Не удалось сохранить правила и журнал"; return; }
         }
-        for (auto& combo:rules.combinations) {
-            out<<"combo"; writeIds(combo.ids.data(),combo.size);
-            if (combo.noDup) out<<'\t'<<combo.through<<'\t'<<1;
-            else if (combo.through!=50) out<<'\t'<<combo.through;
-            out<<'\n';
-        }
-        out.close();
-        if (!out || !MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
             std::filesystem::remove(temp,ec);
             storageError="Не удалось сохранить изменения. Они действуют только до перезапуска";
             return;
@@ -645,45 +600,10 @@ class Roller final : public PluginSDK::Plugin {
             return true;
         }
         std::ifstream in(file,std::ios::binary);
-        std::string line;
-        if (!std::getline(in,line)) return false;
-        if (!line.empty() && line.back()=='\r') line.pop_back();
-        if (line!="MagebloodRoller journal 1") return false;
-        bool haveExcluded=false;
-        Rules loaded;
-        while (std::getline(in,line)) {
-            if (!line.empty() && line.back()=='\r') line.pop_back();
-            auto parts=splitTabs(line);
-            if (parts.empty()) continue;
-            int through=50;
-            if ((parts[0]=="group" || parts[0]=="combo") && (parts.size()==3 || (parts[0]=="combo" && parts.size()==4)) &&
-                (!parseInteger(parts[2],through) || through<25 || through>50)) return false;
-            if (parts[0]=="excluded") {
-                std::vector<int> ids;
-                if (haveExcluded || parts.size()!=2 || !parseIdList(parts[1],ids)) return false;
-                haveExcluded=true;
-                std::sort(ids.begin(),ids.end());
-                ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
-                loaded.excluded=std::move(ids);
-            } else if (parts[0]=="group") {
-                std::vector<int> ids;
-                if ((parts.size()!=2 && parts.size()!=3) || !parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) return false;
-                std::sort(ids.begin(),ids.end());
-                if (std::adjacent_find(ids.begin(),ids.end())!=ids.end()) return false;
-                Legacy values{};
-                values.fill(ids.front());
-                std::copy(ids.begin(),ids.end(),values.begin());
-                if (!loaded.excludeGroup(values,through)) return false;
-            } else if (parts[0]=="combo") {
-                std::vector<int> ids;
-                if (parts.size()<2 || parts.size()>4 || !parseIdList(parts[1],ids)) return false;
-                bool dupFlag=false;
-                if (parts.size()==4) { int flag=0; if (!parseInteger(parts[3],flag) || (flag!=0 && flag!=1)) return false; dupFlag=flag==1; }
-                if (!loaded.addCombination(ids,through,dupFlag)) return false;
-            }
-        }
-        if (!haveExcluded || in.bad() || !in.eof()) return false;
-        rules=std::move(loaded);
+        const std::string text((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+        if (in.bad()) return false;
+        std::string error;
+        if (!journal::parse(text,rules,error)) return false;
         return true;
     }
     static bool shiftEvent(bool down) {
