@@ -2,6 +2,7 @@
 // Пояса и пороги — из реальных сценариев редактирования правил «без дублей».
 #include "Journal.h"
 #include "JournalFiles.h"
+#include "LegacyColors.h"
 #include "Roll.h"
 #include "SalesRules.h"
 
@@ -547,6 +548,10 @@ void testJournal() {
         check(text.find("rule\t5,11\t30\t0\t0\t0\n")!=std::string::npos,"новая строка заканчивается нулевым changed");
     }
 }
+
+static_assert(roller::paletteUsable(),"палитра Legacy: все 14 цветов различны и в диапазоне 24 бит");
+static_assert(roller::rgbOf(5)==0xFFCD3Cu,"rgbOf отдаёт цвет по id (Gold=5)");
+static_assert(roller::rgbOf(999)==0,"rgbOf отдаёт ноль для неизвестного id");
 
 void testRuleOrder() {
     roller::Rules rules;
