@@ -5,6 +5,7 @@
 #include "LegacyColors.h"
 #include "Roll.h"
 #include "SalesRules.h"
+#include "SalesSummary.h"
 #include "Trade.h"
 #include "Session.h"
 #include "TradeHistory.h"
@@ -150,6 +151,8 @@ std::string formatAmount(double value) {
     if (!text.empty() && text.back()=='.') text.pop_back();
     return text.empty()?"0":text;
 }
+// Сумма с явным знаком: форматAmount сам ставит минус, плюс добавляем только положительному.
+std::string signedAmount(double value) { return value>=0 ? std::string("+")+formatAmount(value) : formatAmount(value); }
 
 std::string currencyName(int index) {
     switch (index) {
@@ -366,15 +369,21 @@ class Roller final : public PluginSDK::Plugin {
             }
             const history::Sale* sold=history::bestFor(historySales,belt.values,belt.effect);
             if (sold && (sold->currency.empty()||history::lower(sold->currency)=="divine")) {
-                auto group=groupOf(belt.values);
-                auto text=formatAmount(sold->amount);
-                if (group && group->duplicates>0 && sold->effect>=0) text+="-"+std::to_string(sold->effect)+"%";
+                // оверлей показывает профит от базы и эффект; без известной базы профит не посчитать
+                std::string text;
+                ImU32 color=IM_COL32(255,255,255,255);
+                if (sold->base>0) {
+                    const double profit=sold->amount-sold->base;
+                    text=signedAmount(profit);
+                    if (sold->effect>=0) text+="/"+std::to_string(sold->effect)+"%";
+                    color=profit>0?IM_COL32(110,255,140,255):(profit<0?IM_COL32(255,110,110,255):IM_COL32(255,255,255,255));
+                } else text="—";
                 float h=it->ScreenValid?it->ScreenH:it->Height*grid.CellSize;
                 auto size=ImGui::CalcTextSize(text.c_str());
                 float scale=(std::min)(1.0f,(w/2-5)/(std::max)(1.0f,size.x));
                 ImVec2 pos{x+w/2-size.x*scale/2,y+h-size.y*scale-3};
                 draw->AddRectFilled({pos.x-2,pos.y-1},{pos.x+size.x*scale+2,pos.y+size.y*scale+1},IM_COL32(0,0,0,200),2);
-                draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,IM_COL32(255,255,255,255),text.c_str());
+                draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,color,text.c_str());
             }
         }
     }
@@ -407,6 +416,7 @@ class Roller final : public PluginSDK::Plugin {
     std::set<std::string> historyKeys;
     std::map<std::string,double> historyPrices;
     std::map<std::string,std::string> historyNicks;   // uid → ник из Firebase
+    std::map<std::string,int> histShown;              // сколько «показать ещё» нажато в ячейке пользователя
     std::future<history::Result> historyTask;
     uint64_t historyNext=0;
     std::string historyStatus;
@@ -1701,20 +1711,68 @@ public:
             }
             ImGui::Text("Загружено продаж из истории: %d",int(historySales.size()));
             if (!historyStatus.empty()) ImGui::TextDisabled("%s",historyStatus.c_str());
-            {
+            if (ImGui::CollapsingHeader("Продажи по пользователям",&sectionHistOpen)) {
+                ImGui::Indent(8.0f);
                 auto sorted=historySales;
                 std::ranges::sort(sorted,[](const auto& a,const auto& b){return a.time>b.time;});
-                for (size_t i=0;i<(std::min)(sorted.size(),size_t(20));++i) {
-                    const auto& sale=sorted[i];
-                    auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
-                    auto base=resolveBase(sale);
-                    auto baseText=base>0?" · база "+formatAmount(base)+" div":"";
-                    if (sale.hasLegacy)
-                        ImGui::TextDisabled("%s  %s %s — %s, %d%%%s",when.c_str(),formatAmount(sale.amount).c_str(),
-                            sale.currency.c_str(),describeSorted(sale.legacy).c_str(),sale.effect,baseText.c_str());
-                    else
-                        ImGui::TextDisabled("%s  %s %s — нет модов%s",when.c_str(),formatAmount(sale.amount).c_str(),sale.currency.c_str(),baseText.c_str());
+                std::map<std::string,std::vector<const history::Sale*>> byOwner;
+                for (const auto& sale:sorted) byOwner[sale.owner].push_back(&sale);
+                auto rows=sales::summarize(historySales);
+                if (rows.empty()) ImGui::TextDisabled("Продаж ещё нет");
+                else {
+                    // ячейки фиксированной ширины: появление четвёртого пользователя не переворачивает вёрстку
+                    const float avail=ImGui::GetContentRegionAvail().x;
+                    const int cells=avail>=760?3:(avail>=500?2:1);
+                    const float cellWidth=(avail-float(cells-1)*12.0f)/float(cells);
+                    auto nickFor=[&](const std::string& owner){
+                        if (owner.empty()) return std::string("Без аккаунта");
+                        auto it=historyNicks.find(owner);
+                        if (it!=historyNicks.end() && !it->second.empty()) return it->second;
+                        return owner.substr(0,8);
+                    };
+                    // сколько «показать ещё» нажато в каждой ячейке: 20 продаж за один нажатие
+                    auto shown=[&](const std::string& owner){ return size_t(histShown[owner])*20; };
+                    for (size_t r=0;r<rows.size();r+=size_t(cells)) {
+                        for (int c=0;c<cells && r+size_t(c)<rows.size();++c) {
+                            const auto& row=rows[r+size_t(c)];
+                            if (c) ImGui::SameLine();
+                            ImGui::PushID(row.owner.empty()?"ownerless":row.owner.c_str());
+                            ImGui::BeginChild("##user",ImVec2(cellWidth,230.0f),true);
+                            ImGui::TextUnformatted(nickFor(row.owner).c_str());
+                            ImGui::PushStyleColor(ImGuiCol_Text,row.profit>0?green:(row.profit<0?red:ImGui::GetStyleColorVec4(ImGuiCol_Text)));
+                            const std::string total=signedAmount(row.profit);
+                            ImGui::Text("Общий профит: %s",total.c_str());
+                            ImGui::PopStyleColor();
+                            ImGui::TextDisabled("%d продаж · без базы: %d",row.sales,row.noBase);
+                            ImGui::Separator();
+                            const auto& list=byOwner[row.owner];
+                            const size_t from=shown(row.owner);
+                            const size_t limit=(std::min)(list.size(),from+20);
+                            for (size_t i=from;i<limit;++i) {
+                                const auto& sale=*list[i];
+                                auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
+                                if (sale.base>0) {
+                                    const double profit=sale.amount-sale.base;
+                                    const std::string effect=sale.effect>=0?" · "+std::to_string(sale.effect)+"%":"";
+                                    const std::string gain=signedAmount(profit);
+                                    ImGui::TextDisabled("%s  %s %s  %s%s",when.c_str(),formatAmount(sale.amount).c_str(),
+                                        sale.currency.c_str(),gain.c_str(),effect.c_str());
+                                } else {
+                                    ImGui::TextDisabled("%s  %s %s  база неизвестна",when.c_str(),
+                                        formatAmount(sale.amount).c_str(),sale.currency.c_str());
+                                }
+                                if (sale.hasLegacy) ImGui::TextDisabled("  %s",describeSorted(sale.legacy).c_str());
+                            }
+                            if (list.size()>limit) {
+                                const std::string more="Показать ещё (осталось "+std::to_string(list.size()-limit)+")##more";
+                                if (ImGui::SmallButton(more.c_str())) ++histShown[row.owner];
+                            }
+                            ImGui::EndChild();
+                            ImGui::PopID();
+                        }
+                    }
                 }
+                ImGui::Unindent(8.0f);
             }
             ImGui::Separator();
             ImGui::TextUnformatted("Синхронизация продаж между друзьями (Firebase)");
