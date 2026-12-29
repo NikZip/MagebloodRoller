@@ -54,17 +54,12 @@ inline std::string serialize(const roller::Rules& rules) {
     out+="excluded";
     appendIds(out,rules.excluded.data(),int(rules.excluded.size()));
     out+='\n';
-    for (const auto& group:rules.groups) {
-        out+="group";
-        appendIds(out,group.ids.data(),4-group.duplicates);
-        if (group.through!=50) out+='\t'+std::to_string(group.through);
-        out+='\n';
-    }
-    for (const auto& combo:rules.combinations) {
-        out+="combo";
-        appendIds(out,combo.ids.data(),combo.size);
-        if (combo.noDup) out+='\t'+std::to_string(combo.through)+"\t1";
-        else if (combo.through!=50) out+='\t'+std::to_string(combo.through);
+    // порядок списка сохраняется: точное правило пишется строкой group, неточное — combo
+    for (const auto& rule:rules.rules) {
+        out+=rule.exact?"group":"combo";
+        appendIds(out,rule.ids.data(),rule.size);
+        if (!rule.exact && rule.noDup) out+='\t'+std::to_string(rule.through)+"\t1";
+        else if (rule.through!=50) out+='\t'+std::to_string(rule.through);
         out+='\n';
     }
     return out;
@@ -113,13 +108,13 @@ inline bool parse(std::string_view text,roller::Rules& out,std::string& error) {
             roller::Legacy values{};
             values.fill(ids.front());
             std::copy(ids.begin(),ids.end(),values.begin());
-            if (!loaded.excludeGroup(values,through)) { error="группа не добавлена"; return false; }
+            if (!loaded.addRule(ids,through,true,false)) { error="группа не добавлена"; return false; }
         } else if (parts[0]=="combo") {
             std::vector<int> ids;
             if (parts.size()<2 || parts.size()>4 || !parseIdList(parts[1],ids)) { error="состав сочетания некорректен"; return false; }
             bool dupFlag=false;
             if (parts.size()==4) { int flag=0; if (!parseInteger(parts[3],flag) || (flag!=0 && flag!=1)) { error="флаг дублей некорректен"; return false; } dupFlag=flag==1; }
-            if (!loaded.addCombination(ids,through,dupFlag)) { error="сочетание не добавлено"; return false; }
+            if (!loaded.addRule(ids,through,false,dupFlag)) { error="сочетание не добавлено"; return false; }
         }
     }
     if (!haveExcluded) { error="в журнале нет строки excluded"; return false; }

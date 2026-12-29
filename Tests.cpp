@@ -48,6 +48,12 @@ const Belt kBelts[]={
 };
 const int kThresholds[]={25,30,35,45,50};
 
+std::vector<int> uniqueIds(const roller::Legacy& values) {
+    auto sorted=roller::combination(values);
+    const auto end=std::unique(sorted.begin(),sorted.end());
+    return {sorted.begin(),end};
+}
+
 bool has(const roller::Legacy& values,int id) {
     for (int value:values) if (value==id) return true;
     return false;
@@ -94,20 +100,13 @@ std::vector<RuleSpec> goldenSpecs() {
     return out;
 }
 
-roller::Legacy goldenShape(const std::vector<int>& ids) {
-    roller::Legacy values{};
-    values.fill(ids.front());
-    for (int i=0;i<int(ids.size());++i) values[i]=ids[i];
-    return values;
-}
-
 unsigned long long goldenDigest() {
     unsigned long long digest=14695981039346656037ULL;
     for (const RuleSpec& spec:goldenSpecs()) {
         roller::Rules rules;
         rules.excluded.clear();
-        if (spec.exact) rules.excludeGroup(goldenShape(spec.ids),spec.through);
-        else rules.addCombination(spec.ids,spec.through,spec.noDup);
+        if (spec.exact) rules.addRule(spec.ids,spec.through,true,false);
+        else rules.addRule(spec.ids,spec.through,false,spec.noDup);
         for (int a=0;a<4;++a) for (int b=0;b<4;++b) for (int c=0;c<4;++c) for (int d=0;d<4;++d) {
             const roller::Legacy values{kGoldenAlphabet[a],kGoldenAlphabet[b],kGoldenAlphabet[c],kGoldenAlphabet[d]};
             for (int e=-1;e<=51;++e) {
@@ -142,7 +141,7 @@ void testDecideMatrix() {
         for (int noDup=0;noDup<2;++noDup) {
             for (int through:kThresholds) {
                 auto rules=rulesWithoutExcluded();
-                check(rules.addCombination({Gold,Silver},through,noDup!=0),
+                check(rules.addRule({Gold,Silver},through,false,noDup!=0),
                       std::string("правило {Gold,Silver} до ")+std::to_string(through)+"% добавлено"
                       +(noDup?", без дублей":""));
                 for (int effect:kThresholds) {
@@ -187,7 +186,7 @@ void testOracle() {
         const Belt& belt=kBelts[expect.belt];
         for (int noDup=0;noDup<2;++noDup) {
             auto rules=rulesWithoutExcluded();
-            rules.addCombination({Gold,Silver},expect.through,noDup!=0);
+            rules.addRule({Gold,Silver},expect.through,false,noDup!=0);
             const bool want=noDup?expect.noDupRoll!=0:expect.plainRoll!=0;
             const auto got=rules.decide(belt.ids,expect.effect);
             check(got==(want?roller::Roll:roller::Keep),
@@ -200,89 +199,92 @@ void testOracle() {
 
 void testRuleShape() {
     auto rules=rulesWithoutExcluded();
-    check(!rules.addCombination({Gold},30),"одно Legacy правилом не считается");
-    check(!rules.addCombination({Gold,Silver},24),"порог ниже 25% отклонён");
-    check(!rules.addCombination({Gold,Silver},51),"порог выше 50% отклонён");
-    check(rules.addCombination({Gold,Silver,Ruby},30),"тройка Legacy — правило");
+    check(!rules.addRule({Gold},30),"одно Legacy неточным правилом не считается");
+    check(!rules.addRule({Gold,Silver},24),"порог ниже 25% отклонён");
+    check(!rules.addRule({Gold,Silver},51),"порог выше 50% отклонён");
+    check(rules.addRule({Gold,Silver,Ruby},30),"тройка Legacy — правило");
     check(rules.decide({Gold,Silver,3,13},30)==roller::Keep,
           "тройка {Gold,Silver,Ruby} не срабатывает на поясе без Ruby");
     check(rules.decide({Gold,Silver,Ruby,Ruby},30)==roller::Roll,
           "тройка {Gold,Silver,Ruby} срабатывает на поясе с Ruby");
-    {   // инвариант самого правила: состав меньше двух Legacy невалиден
-        const roller::Combo one{30,{Gold,-1,-1,-1},1,false};
-        check(!roller::Rules{}.containsAll({Gold,Silver,3,13},one,0),
-              "сочетание из одного Legacy не валидно и ни на что не влияет");
+    {   // инвариант самого правила: неточное правило из одного Legacy невалидно
+        roller::Rule one;
+        one.ids={Gold,-1,-1,-1};
+        one.size=1;
+        one.through=30;
+        check(!one.valid() && !roller::Rules{}.containsAll({Gold,Silver,3,13},0,one),
+              "правило из одного Legacy неточным не бывает и ни на что не влияет");
     }
 }
 
 void testNoDupSpotChecks() {
     {   // пояс без дублей — под правило «без дублей» попадает
         auto rules=rulesWithoutExcluded();
-        rules.addCombination({Gold,Silver},30,true);
+        rules.addRule({Gold,Silver},30,false,true);
         check(rules.decide({Gold,Silver,Ruby,Topaz},30)==roller::Roll,"plain-пояс рероллится правилом без дублей");
     }
     {   // любой пояс с дублями — не попадает, даже при «Все %»
         for (const Belt& belt:kBelts) {
             if (belt.duplicates==0) continue;
             auto rules=rulesWithoutExcluded();
-            rules.addCombination({Gold,Silver},50,true);
+            rules.addRule({Gold,Silver},50,false,true);
             check(rules.decide(belt.ids,50)==roller::Keep,
                   std::string(belt.name)+" не рероллится правилом без дублей при 50%");
         }
     }
     {   // то же сочетание без чекбокса — отдельное правило, покрывает и дубли, и plain
         auto rules=rulesWithoutExcluded();
-        rules.addCombination({Gold,Silver},30,true);
-        check(rules.addCombination({Gold,Silver},30,false),"то же сочетание без дублей-флага — отдельное правило");
-        check(rules.combinations.size()==2,"два правила рядом");
+        rules.addRule({Gold,Silver},30,false,true);
+        check(rules.addRule({Gold,Silver},30,false,false),"то же правило без флага дублей — отдельное правило");
+        check(rules.rules.size()==2,"два правила рядом");
         check(rules.decide({Gold,Gold,Silver,Silver},30)==roller::Roll,"обычное правило берёт пояс с дублями");
         check(rules.decide({Gold,Silver,Ruby,Topaz},30)==roller::Roll,"обычное правило берёт plain-пояс");
-        check(!rules.addCombination({Gold,Silver},30,false),"дубликат правила отклонён");
+        check(!rules.addRule({Gold,Silver},30,false,false),"дубликат правила отклонён");
     }
 }
 
 void testGroupRuleInteraction() {
-    {   // правило группы (учитывает дубли по построению) + правило-сочетание без дублей
+    {   // точное правило (учитывает дубли по построению) + неточное правило без дублей
         auto rules=rulesWithoutExcluded();
-        rules.excludeGroup({Gold,Silver,Silver,Silver},45);
-        rules.addCombination({Gold,Silver},25,true);
-        check(rules.decide({Gold,Silver,Silver,Silver},30)==roller::Roll,"группа {Gold,Silver} 3 дублей рероллится правилом группы");
-        check(rules.decide({Gold,Silver,Ruby,Topaz},25)==roller::Roll,"plain-пояс рероллится сочетанием до 25%");
+        rules.addRule({Gold,Silver},45,true);
+        rules.addRule({Gold,Silver},25,false,true);
+        check(rules.decide({Gold,Silver,Silver,Silver},30)==roller::Roll,"пояс {Gold,Silver} с 2 дублями рероллится точным правилом");
+        check(rules.decide({Gold,Silver,Ruby,Topaz},25)==roller::Roll,"plain-пояс рероллится неточным правилом до 25%");
         check(rules.decide({Gold,Silver,Ruby,Topaz},30)==roller::Keep,"plain-пояс с эффектом 30% выше порога 25% — keep");
-        check(rules.decide({Gold,Silver,Silver,Silver},50)==roller::Keep,"пояс с дублями и эффектом 50% выше порога группы 45% — keep");
+        check(rules.decide({Gold,Silver,Silver,Silver},50)==roller::Keep,"пояс с дублями и эффектом 50% выше порога 45% — keep");
     }
-    {   // группа и сочетание сработали вместе — берётся больший порог
+    {   // точное и неточное сработали вместе — берётся больший порог
         auto rules=rulesWithoutExcluded();
-        rules.excludeGroup({Gold,Silver,Silver,Ruby},45);   // группа {Gold,Silver,Ruby}, 1 дубль
-        rules.addCombination({Gold,Silver},25,false);
-        check(rules.decide({Gold,Gold,Silver,Ruby},30)==roller::Roll,"пояс берёт максимум: группа 45% > сочетание 25%");
+        rules.addRule({Gold,Silver,Ruby},45,true);          // состав {Gold,Silver,Ruby}, 1 дубль
+        rules.addRule({Gold,Silver},25);
+        check(rules.decide({Gold,Gold,Silver,Ruby},30)==roller::Roll,"пояс берёт максимум: точное 45% > неточное 25%");
         check(rules.decide({Gold,Gold,Silver,Ruby},50)==roller::Keep,"эффект выше обоих порогов — keep");
     }
-    {   // noDup-сочетание не «закрывает» группу с дублями
+    {   // неточное правило с noDup не «закрывает» точное правило с дублями
         auto rules=rulesWithoutExcluded();
-        const roller::GroupRule group{{{Gold,Silver,-1,-1},2},45};
-        rules.combinations.push_back(roller::Combo{50,{Gold,Silver,-1,-1},2,true});
-        check(!sales::groupCovered(rules,group),"noDup-сочетание не покрывает группу с дублями");
-        rules.combinations[0].noDup=false;
-        check(sales::groupCovered(rules,group),"обычное сочетание покрывает группу с дублями");
+        rules.addRule({Gold,Silver},50,false,true);   // покрывающее правило
+        rules.addRule({Gold,Silver},45,true);         // точная цель: пояс {Gold,Silver,Silver,Silver}
+        check(!sales::ruleCovered(rules,rules.rules[1]),"неточное правило без дублей не покрывает точное с дублями");
+        rules.rules[0].noDup=false;
+        check(sales::ruleCovered(rules,rules.rules[1]),"обычное неточное правило покрывает точное с дублями");
     }
 }
 
 void testCoverageCount() {
     auto rules=rulesWithoutExcluded();
-    for (const Belt& belt:kBelts) rules.excludeGroup(belt.ids,50);
-    // уникальных групп четыре: {Gold}3, {Gold,Silver}2, {Gold,Silver,Ruby}1, {Gold,Silver,Ruby,Topaz}0
-    check(rules.groups.size()==4,"четыре уникальных группы из семи поясов");
-    check(sales::comboGroupCount(rules,roller::Combo{50,{Gold,Silver,-1,-1},2,false})==3,
-          "обычное сочетание {Gold,Silver} покрывает 3 группы");
-    check(sales::comboGroupCount(rules,roller::Combo{50,{Gold,Silver,-1,-1},2,true})==1,
-          "сочетание {Gold,Silver} без дублей покрывает 1 группу");
+    for (const Belt& belt:kBelts) rules.addRule(uniqueIds(belt.ids),50,true);   // повторы составов отклоняются
+    // уникальных составов четыре: {Gold}3 дубля, {Gold,Silver}2, {Gold,Silver,Ruby}1, {Gold,Silver,Ruby,Topaz}0
+    check(rules.rules.size()==4,"четыре уникальных состава из семи поясов");
+    check(sales::coverageCount(rules,sales::manualRule(50,{Gold,Silver,-1,-1},2))==3,
+          "обычное правило {Gold,Silver} покрывает 3 состава");
+    check(sales::coverageCount(rules,sales::manualRule(50,{Gold,Silver,-1,-1},2,true))==1,
+          "правило {Gold,Silver} без дублей покрывает 1 состав");
 }
 
 void testSalesVerdicts() {
     {   // конфликт только у plain-пояса
         auto rules=rulesWithoutExcluded();
-        rules.addCombination({Gold,Silver},30,true);
+        rules.addRule({Gold,Silver},30,false,true);
         const auto beltWithDups=kBelts[1];
         check(sales::saleVerdict(rules,saleOf(beltWithDups,30)).state==sales::SaleState::None,
               "продажа пояса с дублями не конфликтует с правилом без дублей");
@@ -292,33 +294,88 @@ void testSalesVerdicts() {
     }
     {   // эффект продажи ровно равен порогу группы — это конфликт, а не защита
         auto rules=rulesWithoutExcluded();
-        rules.excludeGroup({Gold,Silver,Silver,Silver},30);
+        rules.addRule({Gold,Silver},30,true);
         const auto verdict=sales::saleVerdict(rules,saleOf(kBelts[3],30));
         check(verdict.state==sales::SaleState::Conflict&&verdict.groupRule==0,
-              "продажа с эффектом ровно равным порогу группы — конфликт");
+              "продажа с эффектом ровно равным порогу точного правила — конфликт");
     }
     {   // защита: порог ниже эффекта продажи
         auto rules=rulesWithoutExcluded();
-        rules.addCombination({Gold,Silver},45,false);
+        rules.addRule({Gold,Silver},45);
         check(sales::saleVerdict(rules,saleOf(kBelts[2],50)).state==sales::SaleState::Protected,
               "продажа с эффектом 50% под правилом до 45% — защита");
     }
     {   // понижение и удаление правил по продаже
         auto rules=rulesWithoutExcluded();
-        rules.addCombination({Gold,Silver},45,true);
-        rules.addCombination({Gold,Silver},45,false);
-        check(sales::lowerCombosForSale(rules,saleOf(kBelts[1],40))==1,
-              "продажа пояса с дублями понижает только обычное правило");
-        check(rules.combinations[0].through==45&&rules.combinations[1].through==39,
-              "noDup-правило не тронуто, обычное понижено до 39%");
+        rules.addRule({Gold,Silver},45,false,true);
+        rules.addRule({Gold,Silver},45);
+        rules.addRule({Gold,Silver},45,true);
+        check(sales::lowerRulesForSale(rules,saleOf(kBelts[1],40))==1,
+              "продажа понижает только неточные правила");
+        check(rules.rules[0].through==45&&rules.rules[1].through==39&&rules.rules[2].through==45,
+              "noDup-правило и точное правило не тронуты, обычное понижено до 39%");
         auto drop=rulesWithoutExcluded();
-        drop.addCombination({Gold,Silver},45,true);
-        check(sales::dropCombosForSale(drop,saleOf(kBelts[5],50))==1&&drop.combinations.empty(),
+        drop.addRule({Gold,Silver},45,false,true);
+        check(sales::dropRulesForSale(drop,saleOf(kBelts[5],50))==1&&drop.rules.empty(),
               "продажа plain-пояса убирает noDup-правило");
         auto keep=rulesWithoutExcluded();
-        keep.addCombination({Gold,Silver},45,true);
-        check(sales::dropCombosForSale(keep,saleOf(kBelts[3],50))==0&&!keep.combinations.empty(),
+        keep.addRule({Gold,Silver},45,false,true);
+        check(sales::dropRulesForSale(keep,saleOf(kBelts[3],50))==0&&!keep.rules.empty(),
               "продажа пояса с дублями не убирает noDup-правило");
+    }
+}
+
+void testUnifiedRuleModel() {
+    {   // повторы id в неточном правиле требуют двух слотов
+        roller::Rules rules;
+        check(rules.addRule({13,13},30),"правило с повторами id добавляется");
+        check(rules.decide({13,3,7,12},30)==roller::Keep,"одно Sulphur не подходит");
+        check(rules.decide({13,13,3,7},30)==roller::Roll,"два Sulphur подходят");
+    }
+    {   // точное правило из одного Legacy
+        roller::Rules rules;
+        check(rules.addRule({5},30,true),"точное правило из одного Legacy допустимо");
+        check(rules.decide({5,5,5,5},30)==roller::Roll,"совпадает только с четырьмя одинаковыми");
+        check(rules.decide({5,5,5,11},30)==roller::Keep,"добавление лишний Legacy ломает совпадение");
+    }
+    {   // точное правило не принимает лишний состав
+        roller::Rules rules;
+        rules.excluded.clear();   // иначе Ruby/Topaz рероллится как всегда исключаемые
+        rules.addRule({5,11},30,true);
+        check(rules.decide({5,11,5,11},30)==roller::Roll,"ровно этот состав подходит");
+        check(rules.decide({5,11,9,14},30)==roller::Keep,"лишний Legacy — не подходит");
+    }
+    {   // границы и дедупликация
+        roller::Rules rules;
+        check(!rules.addRule({5},30),"одно Legacy без точного правила отклоняется");
+        check(!rules.addRule({5,11},24),"порог 24 отклоняется");
+        check(!rules.addRule({5,11},51),"порог 51 отклоняется");
+        check(!rules.addRule({5,11},30,true,true),"noDup вместе с точным правилом отклоняется");
+        rules.addRule({5,11},30,false,false);
+        check(!rules.addRule({5,11},40,false,false),"дубликат отклоняется и при другом пороге");
+        check(rules.addRule({5,11},30,false,true),"то же с noDup — отдельное правило");
+        check(rules.addRule({5,11},30,true,false),"то же точное — отдельное правило");
+        check(rules.rules.size()==3,"три правила рядом");
+    }
+    {   // ключ правила не зависит от порога и различает exact
+        roller::Rules rules;
+        rules.addRule({5,11},30,false,false);
+        rules.addRule({5,11},45,true,false);
+        check(roller::keyOf(rules.rules[0])==roller::keyOf(rules.rules[0]),"ключ совпадает сам с собой");
+        check(!(roller::keyOf(rules.rules[0])==roller::keyOf(rules.rules[1])),"неточное и точное с тем же составом различаются");
+    }
+    {   // число дублей: у точного — 4-size, у неточного — соседние повторы
+        roller::Rules rules;
+        rules.addRule({5,11},30,true);
+        rules.addRule({5,5,11},30);
+        check(roller::duplicatesOf(rules.rules[0])==2,"точное {5,11} означает 2 дубля");
+        check(roller::duplicatesOf(rules.rules[1])==1,"неточное {5,5,11} имеет один повтор");
+    }
+    {   // краевые эффекты
+        roller::Rules high; high.addRule({5,11},50);
+        check(high.decide({5,11,3,7},-1)==roller::Roll,"порог 50 рероллит даже при неизвестном эффекте");
+        roller::Rules low; low.addRule({5,11},30);
+        check(low.decide({5,11,3,7},-1)==roller::Unknown,"порог 30 при неизвестном эффекте — Unknown");
     }
 }
 
@@ -326,17 +383,18 @@ void testJournal() {
     {   // round-trip: правила переживают запись и чтение
         roller::Rules source;
         source.excluded={9,10};
-        source.excludeGroup({5,5,11,11},40);
-        source.excludeGroup({5,11,9,14},50);
-        source.addCombination({5,11},30,false);
-        source.addCombination({5,11},30,true);
+        source.addRule({5,11},40,true);
+        source.addRule({5,11,9,14},50,true);
+        source.addRule({5,11},30);
+        source.addRule({5,11},30,false,true);
         roller::Rules loaded;
         std::string error;
         check(journal::parse(journal::serialize(source),loaded,error),"журнал читается после записи");
         check(error.empty(),"ошибки при разборе нет");
         check(loaded.excluded==source.excluded,"исключения совпали");
-        check(loaded.groups==source.groups,"группы совпали");
-        check(loaded.combinations==source.combinations,"сочетания совпали");
+        check(loaded.rules.size()==source.rules.size(),"число правил совпало");
+        for (size_t i=0;i<source.rules.size();++i)
+            check(loaded.rules[i]==source.rules[i],"правило совпало после round-trip, index "+std::to_string(i));
     }
     {   // заголовок
         roller::Rules loaded; std::string error;
@@ -364,13 +422,13 @@ void testExcludedStillWins() {
     {   // Ruby и Topaz по умолчанию исключены: пояс с ними рероллится всегда
         auto rules=rulesWithoutExcluded();
         rules.excluded={Ruby,Topaz};
-        rules.addCombination({Gold,Silver},50,true);
+        rules.addRule({Gold,Silver},50,false,true);
         check(rules.decide({Gold,Silver,Ruby,Topaz},50)==roller::Roll,
               "исключённый Legacy рероллится независимо от правила без дублей");
     }
     {   // без исключённых Legacy тот же пояс уходит под правило и стоит при эффекте выше порога
         auto rules=rulesWithoutExcluded();
-        rules.addCombination({Gold,Silver},30,true);
+        rules.addRule({Gold,Silver},30,false,true);
         check(rules.decide({Gold,Silver,3,13},25)==roller::Roll,
               "пояс без исключённых Legacy рероллится правилом без дублей");
         check(rules.decide({Gold,Silver,3,13},35)==roller::Keep,
@@ -390,6 +448,7 @@ int main() {
     testGroupRuleInteraction();
     testCoverageCount();
     testSalesVerdicts();
+    testUnifiedRuleModel();
     testExcludedStillWins();
     testJournal();
     std::printf("%d проверок, %d провалов\n",checks,failures);
