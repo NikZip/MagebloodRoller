@@ -2,11 +2,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "SalesSummary.h"
 #include "Trade.h"
 #include "Roll.h"
 #include <cctype>
 #include <charconv>
 #include <filesystem>
+#include <map>
 #include <set>
 
 namespace history {
@@ -26,6 +28,7 @@ struct Sale {
     double amount=0;
     std::string currency;
     double base=0;
+    std::string owner;   // uid владельца продажи из Firebase; пусто — «без аккаунта»
 };
 
 inline std::string lower(std::string_view s) {
@@ -207,6 +210,8 @@ inline Json serialize(const Sale& sale) {
     for (int id:sale.legacy) legacy.Append(Value::CreateNumberValue(id));
     json.SetNamedValue(L"legacy",legacy);
     json.SetNamedValue(L"hasLegacy",Value::CreateBooleanValue(sale.hasLegacy));
+    // пустого владельца не пишем: старые файлы не обрастают полем, а чтение его и так пропускает
+    if (!sale.owner.empty()) put(json,L"owner",sale.owner);
     return json;
 }
 inline bool deserialize(const Json& json,Sale& sale) {
@@ -220,11 +225,12 @@ inline bool deserialize(const Json& json,Sale& sale) {
     sale.currency=winrt::to_string(json.GetNamedString(L"currency",L""));
     sale.base=json.GetNamedNumber(L"base",0);
     sale.hasLegacy=json.GetNamedBoolean(L"hasLegacy",false);
+    sale.owner=winrt::to_string(json.GetNamedString(L"owner",L""));
     auto legacy=json.GetNamedArray(L"legacy",Array());
     sale.legacy.fill(-1);
     if (sale.key.empty() || sale.time.empty() || legacy.Size()!=4 ||
         !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64 ||
-        !(sale.base>=0 && sale.base<=1e15)) return false;
+        sale.owner.size()>128 || !(sale.base>=0 && sale.base<=1e15)) return false;
     for (unsigned i=0;i<4;++i) {
         double v=legacy.GetNumberAt(i);
         if (!(v>=-1 && v<=65535 && v==std::floor(v))) return false;
@@ -235,7 +241,8 @@ inline bool deserialize(const Json& json,Sale& sale) {
 
 inline std::filesystem::path cacheFile(const std::filesystem::path& dir) { return dir/L"sales_cache.json"; }
 
-inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& sales) {
+inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& sales,
+                      const std::map<std::string,std::string>& nicks={}) {
     struct Apartment {
         Apartment(){winrt::init_apartment();}
         ~Apartment(){winrt::uninit_apartment();}
@@ -245,6 +252,11 @@ inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& 
     Json root;
     root.SetNamedValue(L"version",Value::CreateNumberValue(1));
     root.SetNamedValue(L"sales",rows);
+    if (!nicks.empty()) {
+        Json names;
+        for (const auto& entry:nicks) names.SetNamedValue(winrt::to_hstring(entry.first),Value::CreateStringValue(winrt::to_hstring(entry.second)));
+        root.SetNamedValue(L"nicks",names);
+    }
     auto target=cacheFile(dir);
     std::error_code ec;
     std::filesystem::create_directories(dir,ec);
@@ -260,7 +272,8 @@ inline void saveCache(const std::filesystem::path& dir,const std::vector<Sale>& 
     }
 }
 
-inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string& error) {
+inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string& error,
+                                   std::map<std::string,std::string>* nicks=nullptr) {
     std::vector<Sale> sales;
     try {
     struct Apartment {
@@ -287,14 +300,31 @@ inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string&
             if (!deserialize(row.GetObject(),sale) || !seen.insert(sale.key).second) continue;
             sales.push_back(std::move(sale));
         }
+        // ники — необязательное поле: старый кэш их не содержит, и это не ошибка
+        if (nicks) {
+            try {
+                for (const auto& row:root.GetNamedObject(L"nicks").GetObject())
+                    if (row.Value().ValueType()==winrt::Windows::Data::Json::JsonValueType::String) {
+                        const std::string nick=winrt::to_string(row.Value().GetString());
+                        if (!nick.empty() && nick.size()<=64) nicks->emplace(winrt::to_string(row.Key()),nick);
+                    }
+            } catch (...) {}
+        }
     } catch (...) { error="Повреждён sales_cache.json"; return {}; }
     return sales;
     } catch (...) { error="Не удалось прочитать кэш продаж"; return {}; }
 }
 
 inline void merge(std::vector<Sale>& target,std::set<std::string>& keys,const std::vector<Sale>& incoming) {
-    for (const auto& sale:incoming)
-        if (keys.insert(sale.key).second) target.push_back(sale);
+    std::map<std::string,std::size_t> index;
+    for (std::size_t i=0;i<target.size();++i) index.emplace(target[i].key,i);
+    for (const auto& sale:incoming) {
+        // известная продажа дополняется владельцем и базой: первая копия могла прийти без них
+        if (auto it=index.find(sale.key); it!=index.end()) { sales::fillKnown(target[it->second],sale); continue; }
+        keys.insert(sale.key);
+        index.emplace(sale.key,target.size());
+        target.push_back(sale);
+    }
 }
 
 struct Result {

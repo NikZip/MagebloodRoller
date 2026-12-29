@@ -5,7 +5,9 @@
 #include "LegacyColors.h"
 #include "Roll.h"
 #include "SalesRules.h"
+#include "SalesSummary.h"
 
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -549,6 +551,36 @@ void testJournal() {
     }
 }
 
+struct FakeSale { std::string owner,currency; double amount=0,base=0; };
+
+void testSummary() {
+    std::vector<FakeSale> sales={
+        {"u1","Div",240.8,164},   // +76.8
+        {"u1","Div",36,0},        // без базы — в сумму не входит
+        {"u1","Chaos",500,100},   // не Div — в сумму не входит и «без базы» не считается
+        {"u2","Div",10,30},       // -20
+        {"","Div",100,40},        // +60, «без аккаунта»
+    };
+    auto rows=sales::summarize(sales);
+    check(rows.size()==3,"три владельца");
+    // 240.8-164 в double даёт 76.79999999999998: сравниваем с допуском, а не побитово
+    const auto closeTo=[](double a,double b){ return std::abs(a-b)<1e-9; };
+    check(rows[0].owner=="u1" && rows[0].sales==3 && closeTo(rows[0].profit,76.8) && rows[0].noBase==1,
+          "u1: три продажи, профит только по Div с базой, одна без базы");
+    check(rows[1].owner=="u2" && closeTo(rows[1].profit,-20),"u2: отрицательный профит");
+    check(rows[2].owner=="","пустой владелец последним");
+    check(closeTo(rows[2].profit,60),"«без аккаунта» считает профит от базы");
+
+    FakeSale known;
+    sales::fillKnown(known,sales[0]);
+    check(known.owner=="u1" && known.base==164,"fillKnown дополняет пустые поля");
+    FakeSale full; full.owner="u9"; full.base=5;
+    sales::fillKnown(full,sales[0]);
+    check(full.owner=="u9" && full.base==5,"fillKnown не затирает известные поля");
+
+    check(sales::summarize(std::vector<FakeSale>{}).empty(),"пустой список даёт пустую сводку");
+}
+
 static_assert(roller::paletteUsable(),"палитра Legacy: все 14 цветов различны и в диапазоне 24 бит");
 static_assert(roller::rgbOf(5)==0xFFCD3Cu,"rgbOf отдаёт цвет по id (Gold=5)");
 static_assert(roller::rgbOf(999)==0,"rgbOf отдаёт ноль для неизвестного id");
@@ -660,6 +692,7 @@ int main() {
     testUnifiedRuleModel();
     testExcludedStillWins();
     testRuleOrder();
+    testSummary();
     testJournal();
     testJournalFiles();
     testLower();

@@ -17,6 +17,7 @@ using Value=winrt::Windows::Data::Json::JsonValue;
 inline constexpr const wchar_t* host=L"magebloodselled-default-rtdb.europe-west1.firebasedatabase.app";
 inline const std::wstring groupPath=L"/groups/friends/sales";
 inline const std::wstring pricesPath=L"/groups/friends/prices";
+inline const std::wstring usersPath=L"/groups/friends/users";
 
 inline std::string saleId(const std::string& key) {
     std::string out;
@@ -39,6 +40,7 @@ inline Json serialize(const history::Sale& sale) {
     Array legacy;
     for (int id:sale.legacy) legacy.Append(Value::CreateNumberValue(id));
     json.SetNamedValue(L"legacy",legacy);
+    if (!sale.owner.empty()) history::put(json,L"owner",sale.owner);
     return json;
 }
 
@@ -53,10 +55,12 @@ inline std::optional<history::Sale> deserialize(const Json& json) {
     sale.currency=winrt::to_string(json.GetNamedString(L"currency",L""));
     sale.base=json.GetNamedNumber(L"base",0);
     sale.hasLegacy=json.GetNamedBoolean(L"hasLegacy",false);
+    sale.owner=winrt::to_string(json.GetNamedString(L"owner",L""));
     auto legacy=json.GetNamedArray(L"legacy",Array());
     sale.legacy.fill(-1);
     if (sale.key.empty() || sale.time.empty() || sale.time.size()>40 || legacy.Size()!=4 ||
-        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64) return std::nullopt;
+        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64 ||
+        sale.owner.size()>128) return std::nullopt;
     for (unsigned i=0;i<4;++i) {
         double v=legacy.GetNumberAt(i);
         if (!(v>=-1 && v<=65535 && v==std::floor(v))) return std::nullopt;
@@ -215,6 +219,7 @@ struct Result {
     Account account;
     std::vector<history::Sale> remote;
     std::map<std::string,double> prices;
+    std::map<std::string,std::string> nicks;   // uid → ник; при неудаче остаётся пустым
     int patched=0;
     std::string error;
     bool unauthorized=false;
@@ -243,13 +248,20 @@ inline Result sync(Account account,const std::string& email,const std::string& p
             if (user.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
             for (const auto& row:user.Value().GetObject()) {
                 if (row.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
-                if (auto sale=deserialize(row.Value().GetObject()))
+                if (auto sale=deserialize(row.Value().GetObject())) {
+                    // владелец берётся из ключа пользователя: в самой записи его может не быть
+                    sale->owner=winrt::to_string(user.Key());
                     if (seen.insert(sale->key).second) result.remote.push_back(std::move(*sale));
+                }
             }
         }
         Json patch;
         for (const auto& sale:local)
-            if (!seen.count(sale.key)) patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(sale));
+            if (!seen.count(sale.key)) {
+                auto signed_=sale;
+                if (signed_.owner.empty()) signed_.owner=account.uid;
+                patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(signed_));
+            }
         if (patch.Size()) {
             result.patched=int(patch.Size());
             request(host,L"PATCH",groupPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
@@ -265,6 +277,17 @@ inline Result sync(Account account,const std::string& email,const std::string& p
       catch (const std::runtime_error& e) { result.error=e.what(); }
       catch (const winrt::hresult_error& e) { result.error="Firebase: данные — "+winrt::to_string(e.message()); }
       catch (...) { result.error="Не удалось обработать данные Firebase"; }
+    // ники — украшение: сбой здесь не превращается в ошибку синхронизации, продажи уже загружены
+    try {
+        const auto userAuth=L".json?auth="+pricing::encode(account.token);
+        auto userBody=request(host,L"GET",usersPath+userAuth,{},L"Accept: application/json\r\n").body;
+        auto userJson=parse(userBody.empty()||userBody=="null"?std::string("{}"):userBody);
+        for (const auto& user:userJson) {
+            if (user.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
+            const std::string nick=winrt::to_string(user.Value().GetObject().GetNamedString(L"nick",L""));
+            if (!nick.empty() && nick.size()<=64) result.nicks.emplace(winrt::to_string(user.Key()),nick);
+        }
+    } catch (...) {}
     try {
         if (base>0 && (result.prices.empty() || result.prices.rbegin()->second!=base)) {
             Json patch;

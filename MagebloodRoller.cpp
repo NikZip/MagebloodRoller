@@ -406,6 +406,7 @@ class Roller final : public PluginSDK::Plugin {
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
     std::map<std::string,double> historyPrices;
+    std::map<std::string,std::string> historyNicks;   // uid → ник из Firebase
     std::future<history::Result> historyTask;
     uint64_t historyNext=0;
     std::string historyStatus;
@@ -430,10 +431,11 @@ class Roller final : public PluginSDK::Plugin {
                     catch (...) { syncStatus="Не удалось сохранить firebase.dp"; }
                 }
                 for (auto& row:result.prices) historyPrices[row.first]=row.second;
+                for (auto& row:result.nicks) historyNicks[row.first]=row.second;
                 auto before=historySales.size();
                 history::merge(historySales,historyKeys,result.remote);
                 if (historySales.size()!=before) {
-                    try { history::saveCache(dataFolder,historySales); }
+                    try { history::saveCache(dataFolder,historySales,historyNicks); }
                     catch (...) { syncStatus="Не удалось записать sales_cache.json"; }
                 }
                 syncStatus="Firebase: синхронизировано"+(result.patched?(", выгружено "+std::to_string(result.patched)):"")+
@@ -482,11 +484,11 @@ class Roller final : public PluginSDK::Plugin {
             } else {
                 auto before=historySales.size();
                 auto base=market.base?*market.base:0;
-                for (auto& sale:result.sales) if (!sale.base) sale.base=base;
+                for (auto& sale:result.sales) { if (!sale.base) sale.base=base; if (sale.owner.empty()) sale.owner=account.uid; }
                 history::merge(historySales,historyKeys,result.sales);
                 historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
                 historyNext=now+1200000;
-                try { history::saveCache(dataFolder,historySales); }
+                try { history::saveCache(dataFolder,historySales,historyNicks); }
                 catch (...) { historyStatus="Не удалось записать sales_cache.json"; }
                 dbgLog("успех: всего "+std::to_string(historySales.size())+", новых +"+std::to_string(historySales.size()-before));
                 if (!account.uid.empty()) syncNext=0;
@@ -950,7 +952,7 @@ public:
             strncpy_s(historyLeagueText,winrt::to_string(histLeague).c_str(),_TRUNCATE);
             dbgLog("enable: league");
             std::string cacheError;
-            historySales=history::loadCache(dir,cacheError);
+            historySales=history::loadCache(dir,cacheError,&historyNicks);
             for (auto& sale:historySales) historyKeys.insert(sale.key);
             if (!cacheError.empty()) historyStatus=cacheError;
             dbgLog("enable: кэш прочитан, продаж "+std::to_string(historySales.size()));
