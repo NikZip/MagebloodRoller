@@ -274,6 +274,7 @@ inline Result sync(Account account,const std::string& email,const std::string& p
         auto priceBody=request(host,L"GET",pricesPath+auth,{},L"Accept: application/json\r\n").body;
         auto priceJson=parse(priceBody.empty()||priceBody=="null"?std::string("{}"):priceBody);
         for (const auto& row:priceJson) {
+            // только плоская общая карта timestamp→цена; старые per-user узлы prices/<uid> игнорируются
             if (row.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Number) continue;
             result.prices[winrt::to_string(row.Key())]=row.Value().GetNumber();
         }
@@ -296,7 +297,8 @@ inline Result sync(Account account,const std::string& email,const std::string& p
         if (base>0 && (result.prices.empty() || result.prices.rbegin()->second!=base)) {
             Json patch;
             patch.SetNamedValue(winrt::to_hstring(saleId(isoNow())),Value::CreateNumberValue(base));
-            request(host,L"PATCH",pricesPath+L"/"+pricing::encode(account.uid)+L".json?auth="+pricing::encode(account.token)+L"&print=silent",
+            // цена общая: один узел в корне prices, timestamp→цена, независимо от того, кто синхронизировал
+            request(host,L"PATCH",pricesPath+L".json?auth="+pricing::encode(account.token)+L"&print=silent",
                 winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
         }
     } catch (...) {}

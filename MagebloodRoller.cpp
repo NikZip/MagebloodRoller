@@ -546,8 +546,9 @@ class Roller final : public PluginSDK::Plugin {
     int groupSort=0,groupFilter=0;
     bool comboPicked[16]={};
     int comboThrough=30;
-    // Режим конструктора: 0 «этот состав» (exact), 1 «без дублей» (!exact,noDup), 2 «содержит»
-    int comboMode=2;
+    // Режим конструктора: 0 «Точный» (2–4 Legacy, остальные слоты любые, при четырёх — точный состав),
+    // 1 «Дубль» (2–3 Legacy, дубли допустимы)
+    int comboMode=0;
     // Состояние сворачиваемых секций вкладок; хранится в roller.ini
     bool sectionExcOpen=true,sectionNewOpen=true,sectionRulesOpen=true,sectionSalesOpen=true,sectionHistOpen=true;
     unsigned nowStamp() const { return unsigned(std::time(nullptr)); }
@@ -1300,11 +1301,15 @@ public:
                     if (colored) ImGui::PopStyleColor();
                     if (disable) ImGui::EndDisabled();
                 }
-                // «этот состав» закрывает все четыре слота, поэтому при меньшем числе флаконов
-                // недоступен только он: «без дублей» и «содержит» работают с любым числом Legacy
-                const int effective=(comboMode==0 && int(pickedIds.size())<4)?2:comboMode;
-                const bool exact=effective==0;
-                const bool noDup=effective==1;
+                // «Точный» требует 2–4 выбранных Legacy (остальные слоты «любые», при четырёх пояс точный),
+                // «Дубль» — 2–3: четырёх разных флаконов с дублями не бывает, один — это исключение
+                const int n=int(pickedIds.size());
+                const bool exactAvail=n>=2, dupAvail=n>=2&&n<=3;
+                int effective=comboMode;
+                if (effective==0 && !exactAvail) effective=dupAvail?1:-1;
+                else if (effective==1 && !dupAvail) effective=exactAvail?0:-1;
+                const bool exact=effective==0 && n==4;
+                const bool noDup=effective==0 && n<4;
                 ImGui::TextUnformatted("Роллить до:");
                 ImGui::SameLine();
                 ImGui::PushID("ruleThrough");
@@ -1314,18 +1319,16 @@ public:
                 ImGui::TextDisabled("тип:");
                 ImGui::SameLine();
                 auto modeButton=[&](int mode,const char* label,bool enabled){
-                    const bool active=comboMode==mode;
+                    const bool active=effective==mode;
                     if (active) ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.44f,0.72f,1.0f));
                     if (!enabled) ImGui::BeginDisabled(true);
                     if (ImGui::SmallButton(label) && !active) { comboMode=mode; comboHint.clear(); }
                     if (!enabled) ImGui::EndDisabled();
                     if (active) ImGui::PopStyleColor();
                 };
-                modeButton(0,"этот состав",int(pickedIds.size())>=4);
+                modeButton(0,"Точный",exactAvail);
                 ImGui::SameLine();
-                modeButton(1,"без дублей",true);
-                ImGui::SameLine();
-                modeButton(2,"содержит",true);
+                modeButton(1,"Дубль",dupAvail);
                 roller::Rule pickedCombo;
                 pickedCombo.size=int(pickedIds.size());
                 for (int i=0;i<pickedCombo.size;++i) pickedCombo.ids[i]=pickedIds[i];
@@ -1334,7 +1337,7 @@ public:
                 pickedCombo.noDup=noDup;
                 ImGui::TextUnformatted("Получится:");
                 ImGui::SameLine();
-                if (pickedIds.empty()) ImGui::TextDisabled("выберите Legacy");
+                if (n<2) ImGui::TextDisabled(n==1?"один Legacy — это исключение, отметь его в «Всегда исключать»":"выберите Legacy");
                 else {
                     for (int id:pickedIds) {
                         ImGui::SameLine();
@@ -1345,16 +1348,32 @@ public:
                     }
                     ImGui::SameLine();
                     ImGui::TextDisabled("· %s · до %d%%",
-                        exact?"этот состав целиком":noDup?"состав, пояс без дублей":"любой пояс с этим составом",comboThrough);
-                    if (pickedCombo.valid()) ImGui::Text("покрывает %d групп",sales::coverageCount(rules,pickedCombo));
-                    if (effective!=comboMode) ImGui::TextColored(green,"«этот состав» нужен ровно 4 флакона — применится «содержит»");
+                        exact?"этот состав целиком":noDup?"пояс без дублей содержит состав, остальные слоты любые":"пояс содержит состав, дубли допустимы",comboThrough);
+                    if (pickedCombo.valid()) {
+                        ImGui::Text("покрывает %d групп",sales::coverageCount(rules,pickedCombo));
+                        // какой пояс из рюкзака будет рероллиться этим правилом
+                        ImGui::TextDisabled("Под правило рероллится:");
+                        roller::Rules probe;
+                        int shown=0;
+                        for (const auto& belt:belts) {
+                            if (!belt.eligible) continue;   // нечитаемый/испорченный пояс не рероллится
+                            const auto group=roller::groupOf(belt.values);
+                            if (!group || !probe.matchesSale(belt.values,*group,pickedCombo)) continue;
+                            if (shown==8) { ImGui::TextDisabled("…"); break; }
+                            drawChips(belt.values,ImGui::GetContentRegionAvail().x);
+                            if (belt.effect>=0) { ImGui::SameLine(); ImGui::TextDisabled("· %d%%",belt.effect); }
+                            ++shown;
+                        }
+                        if (!shown) ImGui::TextDisabled("нет подходящих поясов в рюкзаке");
+                    }
                 }
+                if (effective<0) ImGui::BeginDisabled(true);
                 if (ImGui::Button("Добавить правило")) {
-                    if (pickedIds.empty()) comboHint="Выберите Legacy";
-                    else if (pickedIds.size()<2 && !exact) comboHint="Для состава нужно минимум два Legacy";
+                    if (n<2) comboHint=n==1?"Один Legacy — это исключение, отметь его в «Всегда исключать»":"Выберите Legacy";
                     else if (!rules.addRule(pickedIds,comboThrough,exact,noDup)) comboHint=exact?"Такой состав уже исключён":"Такое сочетание уже добавлено";
-                    else { rules.rules.back().changed=nowStamp(); for (auto& b:comboPicked) b=false; comboMode=2; comboHint.clear(); saveJournal(); recomputeVerdicts(); }
+                    else { rules.rules.back().changed=nowStamp(); for (auto& b:comboPicked) b=false; comboMode=0; comboHint.clear(); saveJournal(); recomputeVerdicts(); }
                 }
+                if (effective<0) ImGui::EndDisabled();
                 if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
                 ImGui::PopID();
                 ImGui::Unindent(8.0f);
@@ -1792,11 +1811,14 @@ public:
                             if (row.priced) ImGui::PopStyleColor();
                             ImGui::PopID();
                         }
+                        // тела ячеек прибиты к одному Y: BeginChild двигает курсор, и без
+                        // SetCursorPos следующая ячейка рисовалась бы под предыдущей
+                        const float bodyY=ImGui::GetCursorPosY();
                         for (int c=0;c<cells && r+size_t(c)<rows.size();++c) {
                             const auto& row=rows[r+size_t(c)];
                             // ключ ячейки — индекс в строке, а не uid: пустой владелец и uid «ownerless»
                             // иначе получили бы один и тот же идентификатор окна
-                            ImGui::SetCursorPosX(originX+float(c)*(cellWidth+gap));
+                            ImGui::SetCursorPos(ImVec2(originX+float(c)*(cellWidth+gap),bodyY));
                             ImGui::PushID(int(r+size_t(c)));
                             ImGui::BeginChild("##user",ImVec2(cellWidth,210.0f),true);
                             const auto& list=byOwner[row.owner];
