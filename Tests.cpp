@@ -379,42 +379,91 @@ void testUnifiedRuleModel() {
     }
 }
 
+bool parseJournal(const std::string& text,journal::LoadResult& out,std::string& error) {
+    error.clear();
+    return journal::parse(text,out,error);
+}
+
 void testJournal() {
-    {   // round-trip: правила переживают запись и чтение
+    {   // round-trip v2: правила переживают запись и чтение
         roller::Rules source;
         source.excluded={9,10};
         source.addRule({5,11},40,true);
         source.addRule({5,11,9,14},50,true);
         source.addRule({5,11},30);
         source.addRule({5,11},30,false,true);
-        roller::Rules loaded;
+        journal::LoadResult loaded;
         std::string error;
-        check(journal::parse(journal::serialize(source),loaded,error),"журнал читается после записи");
+        check(parseJournal(journal::serialize(source),loaded,error),"журнал читается после записи");
         check(error.empty(),"ошибки при разборе нет");
-        check(loaded.excluded==source.excluded,"исключения совпали");
-        check(loaded.rules.size()==source.rules.size(),"число правил совпало");
+        check(!loaded.legacy,"свежая запись не помечена как требующая миграции");
+        check(loaded.rules.excluded==source.excluded,"исключения совпали");
+        check(loaded.rules.rules.size()==source.rules.size(),"число правил совпало");
         for (size_t i=0;i<source.rules.size();++i)
-            check(loaded.rules[i]==source.rules[i],"правило совпало после round-trip, index "+std::to_string(i));
+            check(loaded.rules.rules[i]==source.rules[i],"правило совпало после round-trip, index "+std::to_string(i));
     }
     {   // заголовок
-        roller::Rules loaded; std::string error;
-        check(!journal::parse("",loaded,error),"пустой текст отклоняется");
-        check(!journal::parse("MagebloodRoller journal 0\nexcluded\t9\n",loaded,error),"чужой заголовок отклоняется");
+        journal::LoadResult loaded; std::string error;
+        check(!parseJournal("",loaded,error),"пустой текст отклоняется");
+        check(!parseJournal("MagebloodRoller journal 0\nexcluded\t9\n",loaded,error),"чужой заголовок отклоняется");
     }
     {   // пороги
-        roller::Rules loaded; std::string error;
-        check(!journal::parse("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t24\n",loaded,error),"порог 24 отклоняется");
-        check(!journal::parse("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t51\n",loaded,error),"порог 51 отклоняется");
-        check(journal::parse("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t25\n",loaded,error),"порог 25 принимается");
+        journal::LoadResult loaded; std::string error;
+        check(!parseJournal("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t24\n",loaded,error),"порог 24 отклоняется");
+        check(!parseJournal("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t51\n",loaded,error),"порог 51 отклоняется");
+        check(parseJournal("MagebloodRoller journal 1\nexcluded\t9\ngroup\t5,11\t25\n",loaded,error),"порог 25 принимается");
+        check(!parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t24\t0\t0\n",loaded,error),"в v2 порог 24 отклоняется");
+        check(!parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t50\t0\t2\n",loaded,error),"в v2 флаг вне 0/1 отклоняется");
     }
     {   // excluded ровно один
-        roller::Rules loaded; std::string error;
-        check(!journal::parse("MagebloodRoller journal 1\nexcluded\t9\nexcluded\t10\n",loaded,error),"вторая строка excluded отклоняется");
-        check(journal::parse("MagebloodRoller journal 1\nexcluded\t\n",loaded,error),"пустой список исключений принимается");
+        journal::LoadResult loaded; std::string error;
+        check(!parseJournal("MagebloodRoller journal 1\nexcluded\t9\nexcluded\t10\n",loaded,error),"вторая строка excluded отклоняется");
+        check(parseJournal("MagebloodRoller journal 1\nexcluded\t\n",loaded,error),"пустой список исключений принимается");
+        check(!parseJournal("MagebloodRoller journal 2\ngroup\t5,11\n",loaded,error),"журнал без строки excluded отклоняется");
     }
-    {   // неизвестный тип строки сегодня пропускается молча — фиксируем поведение
-        roller::Rules loaded; std::string error;
-        check(journal::parse("MagebloodRoller journal 1\nexcluded\t9\nmystery\t1,2\n",loaded,error),"неизвестная строка пропускается");
+    {   // неизвестный тип строки: v1 пропускает молча, v2 отклоняет
+        journal::LoadResult loaded; std::string error;
+        check(parseJournal("MagebloodRoller journal 1\nexcluded\t9\nmystery\t1,2\n",loaded,error),"v1 пропускает неизвестную строку");
+        check(!parseJournal("MagebloodRoller journal 2\nexcluded\t9\nmystery\t1\n",loaded,error),"v2 отклоняет неизвестную строку");
+        check(!parseJournal("MagebloodRoller journal 2\nexcluded\t9\ngroup\t5,11\n",loaded,error),"строка v1 под заголовком v2 отклоняется");
+        check(!parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t30\t0\n",loaded,error),"строка правила не из пяти полей отклоняется");
+    }
+    {   // повтор id в точном правиле — повреждение, а не нормализация
+        journal::LoadResult loaded; std::string error;
+        check(!parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,5\t30\t1\t0\n",loaded,error),"повтор id в точном правиле отклоняется");
+        check(parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,5\t30\t0\t0\n",loaded,error),"повтор id в неточном правиле принимается");
+    }
+    {   // миграция: v1 и эквивалентный v2 дают одни и те же правила
+        const std::string v1="MagebloodRoller journal 1\n"
+            "excluded\t9\n"
+            "group\t5,9,11,14\n"
+            "group\t13\n"
+            "group\t11,5\n"
+            "combo\t5,11\t30\n"
+            "combo\t13,13\t40\t1\n";
+        const std::string v2="MagebloodRoller journal 2\n"
+            "excluded\t9\n"
+            "rule\t5,9,11,14\t50\t1\t0\n"
+            "rule\t13\t50\t1\t0\n"
+            "rule\t5,11\t50\t1\t0\n"
+            "rule\t5,11\t30\t0\t0\n"
+            "rule\t13,13\t40\t0\t1\n";
+        journal::LoadResult fromV1,fromV2;
+        std::string error;
+        check(parseJournal(v1,fromV1,error),"журнал v1 читается");
+        check(error.empty(),"ошибок при чтении v1 нет");
+        check(fromV1.legacy,"журнал v1 помечен как требующий миграции");
+        check(parseJournal(v2,fromV2,error),"журнал v2 читается");
+        check(!fromV2.legacy,"журнал v2 не требует миграции");
+        check(fromV1.rules.excluded==fromV2.rules.excluded,"исключения v1 и v2 совпали");
+        check(fromV1.rules.rules==fromV2.rules.rules,"правила v1 и v2 совпали");
+        check(journal::serialize(fromV1.rules)==v2,"перезапись v1 даёт ровно тот же v2-текст");
+    }
+    {   // перестановка id внутри строки не создаёт новое правило
+        journal::LoadResult a,b; std::string error;
+        parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t11,5\t40\t1\t0\n",a,error);
+        parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t40\t1\t0\n",b,error);
+        check(a.rules.rules==b.rules.rules,"перестановка id канонизируется");
     }
 }
 

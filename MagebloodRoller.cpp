@@ -540,6 +540,7 @@ class Roller final : public PluginSDK::Plugin {
     int bulkThrough=50;
     std::string storageError;
     std::string loadError="Правила ещё не загружены";
+    bool journalMigrationPending=false;   // журнал в формате v1: нужна копия и перезапись в v2
     std::filesystem::path dataFolder;
     bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
     static std::filesystem::path dataDir() {
@@ -564,8 +565,26 @@ class Roller final : public PluginSDK::Plugin {
         }
         return true;
     }
+    // Копия v1 делается до подмены журнала. Непустую существующую копию не перезаписываем:
+    // она могла принадлежать другому v1-журналу, и единственные оригиналы тогда потерялись бы.
+    bool backupJournalV1() {
+        auto file=dataFolder/L"journal.tsv";
+        auto backup=file;
+        backup+=L".v1.bak";
+        std::error_code ec;
+        if (std::filesystem::exists(backup,ec)) {
+            if (ec) { storageError="Не удалось проверить резервную копию журнала"; return false; }
+            const auto size=std::filesystem::file_size(backup,ec);
+            if (!ec && size>0) return true;
+        }
+        if (std::filesystem::copy_file(file,backup,std::filesystem::copy_options::overwrite_existing,ec)) return true;
+        storageError="Не удалось сделать резервную копию журнала journal.tsv.v1.bak";
+        return false;
+    }
     void saveJournal() {
         if (!loadError.empty()) return;
+        // без копии старый журнал не перезаписываем: правило остаётся в памяти, реролл работает
+        if (journalMigrationPending && !backupJournalV1()) return;
         auto file=dataFolder/L"journal.tsv";
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(),ec);
@@ -585,6 +604,7 @@ class Roller final : public PluginSDK::Plugin {
             storageError="Не удалось сохранить изменения. Они действуют только до перезапуска";
             return;
         }
+        journalMigrationPending=false;
         storageError.clear();
     }
     bool loadJournal() {
@@ -599,7 +619,10 @@ class Roller final : public PluginSDK::Plugin {
         const std::string text((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
         if (in.bad()) return false;
         std::string error;
-        if (!journal::parse(text,rules,error)) return false;
+        journal::LoadResult loaded;
+        if (!journal::parse(text,loaded,error)) return false;
+        rules=std::move(loaded.rules);
+        journalMigrationPending=loaded.legacy;
         return true;
     }
     static bool shiftEvent(bool down) {
@@ -888,6 +911,8 @@ public:
         if (!loadJournal()) return;
         loadError.clear();
         storageError.clear();
+        // миграцию начинаем уже с чистыми ошибками, иначе сообщение о сбое записи затрётся
+        if (journalMigrationPending) saveJournal();
         status.clear();
         auto file=dir/L"roller.ini";
         int key=GetPrivateProfileIntW(L"Roller",L"StartKey",VK_F8,file.c_str());

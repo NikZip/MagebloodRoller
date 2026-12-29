@@ -42,7 +42,14 @@ inline bool parseIdList(const std::string& text,std::vector<int>& ids) {
 
 namespace journal {
 
-inline constexpr std::string_view header="MagebloodRoller journal 1";
+// v1 читается для миграции, пишется всегда v2.
+inline constexpr std::string_view headerV1="MagebloodRoller journal 1";
+inline constexpr std::string_view headerV2="MagebloodRoller journal 2";
+
+struct LoadResult {
+    roller::Rules rules;
+    bool legacy=false;   // файл в формате v1: плагину нужно переписать его в v2
+};
 
 inline void appendIds(std::string& out,const int* ids,int count) {
     out+='\t';
@@ -50,16 +57,19 @@ inline void appendIds(std::string& out,const int* ids,int count) {
 }
 
 inline std::string serialize(const roller::Rules& rules) {
-    std::string out{std::string(header)+"\n"};
+    std::string out{std::string(headerV2)+"\n"};
     out+="excluded";
     appendIds(out,rules.excluded.data(),int(rules.excluded.size()));
     out+='\n';
-    // порядок списка сохраняется: точное правило пишется строкой group, неточное — combo
+    // порядок списка сохраняется: правило пишется строкой rule с флагами exact и noDup
     for (const auto& rule:rules.rules) {
-        out+=rule.exact?"group":"combo";
+        out+="rule";
         appendIds(out,rule.ids.data(),rule.size);
-        if (!rule.exact && rule.noDup) out+='\t'+std::to_string(rule.through)+"\t1";
-        else if (rule.through!=50) out+='\t'+std::to_string(rule.through);
+        out+="	"+std::to_string(rule.through);
+        out+='\t';
+        out+=rule.exact?"1":"0";
+        out+='\t';
+        out+=rule.noDup?"1":"0";
         out+='\n';
     }
     return out;
@@ -80,9 +90,12 @@ inline std::vector<std::string_view> splitLines(std::string_view text) {
     return out;
 }
 
-inline bool parse(std::string_view text,roller::Rules& out,std::string& error) {
+inline bool parse(std::string_view text, LoadResult& out, std::string& error) {
     const auto all=splitLines(text);
-    if (all.empty() || all.front()!=header) { error="заголовок журнала не совпал"; return false; }
+    if (all.empty()) { error="журнал пуст"; return false; }
+    const bool v1=all.front()==headerV1;
+    const bool v2=all.front()==headerV2;
+    if (!v1 && !v2) { error="заголовок журнала не совпал"; return false; }
     bool haveExcluded=false;
     roller::Rules loaded;
     for (size_t i=1;i<all.size();++i) {
@@ -91,7 +104,7 @@ inline bool parse(std::string_view text,roller::Rules& out,std::string& error) {
         auto parts=splitTabs(line);
         if (parts.empty()) continue;
         int through=50;
-        if ((parts[0]=="group" || parts[0]=="combo") && (parts.size()==3 || (parts[0]=="combo" && parts.size()==4)) &&
+        if (v1 && (parts[0]=="group" || parts[0]=="combo") && (parts.size()==3 || (parts[0]=="combo" && parts.size()==4)) &&
             (!parseInteger(parts[2],through) || through<25 || through>50)) { error="порог вне 25-50"; return false; }
         if (parts[0]=="excluded") {
             std::vector<int> ids;
@@ -100,25 +113,39 @@ inline bool parse(std::string_view text,roller::Rules& out,std::string& error) {
             std::sort(ids.begin(),ids.end());
             ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
             loaded.excluded=std::move(ids);
-        } else if (parts[0]=="group") {
+        } else if (v1 && parts[0]=="group") {
             std::vector<int> ids;
             if ((parts.size()!=2 && parts.size()!=3) || !parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) { error="состав группы некорректен"; return false; }
             std::sort(ids.begin(),ids.end());
             if (std::adjacent_find(ids.begin(),ids.end())!=ids.end()) { error="в составе группы есть повторы"; return false; }
-            roller::Legacy values{};
-            values.fill(ids.front());
-            std::copy(ids.begin(),ids.end(),values.begin());
             if (!loaded.addRule(ids,through,true,false)) { error="группа не добавлена"; return false; }
-        } else if (parts[0]=="combo") {
+        } else if (v1 && parts[0]=="combo") {
             std::vector<int> ids;
             if (parts.size()<2 || parts.size()>4 || !parseIdList(parts[1],ids)) { error="состав сочетания некорректен"; return false; }
             bool dupFlag=false;
             if (parts.size()==4) { int flag=0; if (!parseInteger(parts[3],flag) || (flag!=0 && flag!=1)) { error="флаг дублей некорректен"; return false; } dupFlag=flag==1; }
             if (!loaded.addRule(ids,through,false,dupFlag)) { error="сочетание не добавлено"; return false; }
+        } else if (v2 && parts[0]=="rule") {
+            if (parts.size()!=5) { error="строка правила некорректна"; return false; }
+            std::vector<int> ids;
+            if (!parseIdList(parts[1],ids) || ids.empty() || ids.size()>4) { error="состав правила некорректен"; return false; }
+            int exact=0,noDup=0;
+            if (!parseInteger(parts[3],exact) || (exact!=0 && exact!=1)) { error="флаг точности некорректен"; return false; }
+            if (!parseInteger(parts[4],noDup) || (noDup!=0 && noDup!=1)) { error="флаг дублей некорректен"; return false; }
+            if (!parseInteger(parts[2],through) || through<25 || through>50) { error="порог вне 25-50"; return false; }
+            std::sort(ids.begin(),ids.end());
+            // повтор id в точном правиле — повреждение журнала, а не нормализация
+            if (exact && std::adjacent_find(ids.begin(),ids.end())!=ids.end()) { error="в точном правиле есть повторы id"; return false; }
+            if (!loaded.addRule(ids,through,exact!=0,noDup!=0)) { error="правило не добавлено"; return false; }
+        } else if (v1) {
+            continue;   // v1 исторически пропускала неизвестные типы строк
+        } else {
+            error="неизвестная строка журнала"; return false;
         }
     }
     if (!haveExcluded) { error="в журнале нет строки excluded"; return false; }
-    out=std::move(loaded);
+    out.rules=std::move(loaded);
+    out.legacy=v1;
     return true;
 }
 
