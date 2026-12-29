@@ -2,6 +2,7 @@
 /tools/
 /tmp/
 /docs/superpowers/
+/graphify-out/
 /tools.py
 *.dll
 *.zip
