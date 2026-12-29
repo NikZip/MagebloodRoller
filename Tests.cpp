@@ -503,9 +503,16 @@ void testJournal() {
     }
     {   // перестановка id внутри строки не создаёт новое правило
         journal::LoadResult a,b; std::string error;
-        parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t11,5\t40\t1\t0\n",a,error);
-        parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t40\t1\t0\n",b,error);
+        // без проверки успеха два провалившихся разбора дали бы два пустых списка и «зелёный» тест
+        check(parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t11,5\t40\t1\t0\n",a,error),"первый разбор успешен");
+        check(parseJournal("MagebloodRoller journal 2\nexcluded\t9\nrule\t5,11\t40\t1\t0\n",b,error),"второй разбор успешен");
+        check(a.rules.rules.size()==1 && b.rules.rules.size()==1,"в каждом разборе по одному правилу");
         check(a.rules.rules==b.rules.rules,"перестановка id канонизируется");
+    }
+    {   // журнал без строки excluded отклоняется и при валидных остальных строках
+        journal::LoadResult loaded; std::string error;
+        check(!parseJournal("MagebloodRoller journal 3\nrule\t5,11\t30\t0\t0\t0\n",loaded,error),"v3 без excluded отклоняется");
+        check(!parseJournal("MagebloodRoller journal 3\nexcluded\t9\nexcluded\t10\n",loaded,error),"вторая строка excluded отклоняется в v3");
     }
     {   // v3: колонка changed, чтение v1/v2/v3
         journal::LoadResult loaded; std::string error;
@@ -553,23 +560,69 @@ void testJournal() {
 
 struct FakeSale { std::string owner,currency; double amount=0,base=0; };
 
+// Метка изменения переживает запись: иначе колонка «Изменено» всегда пустая, а тесты молчат.
+void testStampRoundTrip() {
+    roller::Rules rules;
+    rules.addRule({5,11},30,false,false);
+    rules.addRule({5,11,13},40,true,false);
+    rules.rules[0].changed=1735478400u;
+    rules.rules[1].changed=4294967295u;
+    journal::LoadResult loaded; std::string error;
+    check(parseJournal(journal::serialize(rules),loaded,error),"журнал с метками читается");
+    check(loaded.rules.rules.size()==2,"оба правила на месте");
+    check(loaded.rules.rules[0].changed==1735478400u,"первая метка пережила запись");
+    check(loaded.rules.rules[1].changed==4294967295u,"метка у границы unsigned пережила запись");
+    // ключ правила от метки не зависит: иначе вердикты продаж поехали бы после любой правки
+    roller::Rules same;
+    same.addRule({5,11},30,false,false);
+    check(roller::keyOf(same.rules[0])==roller::keyOf(rules.rules[0]),"keyOf не видит метку изменения");
+}
+
+void testAutoFixKeepsStamp() {
+    history::Sale sale;
+    sale.key="k"; sale.time="2026-12-28T00:00:00Z"; sale.amount=100; sale.currency="divine";
+    sale.effect=35; sale.legacy={5,11,3,7}; sale.hasLegacy=true; sale.base=0;
+    roller::Rules rules;
+    rules.addRule({5,11},40,false,false);
+    rules.rules[0].changed=100;
+    check(sales::lowerRulesForSale(rules,sale)==1,"порог понижен по продаже");
+    check(rules.rules[0].through==34,"порог стал effect-1");
+    check(rules.rules[0].changed==100,"авто-правка не штампует метку изменения");
+}
+
+void testExcludedBeatsKeepingRule() {
+    // правило само по себе оставляет пояс; реролл возможен только из-за исключённого Legacy
+    roller::Rules rules;
+    rules.excluded={};
+    rules.addRule({5,11},30,false,false);
+    check(rules.decide({5,11,3,13},40)==roller::Keep,"без исключений пояс стоит");
+    rules.excluded={3};
+    check(rules.decide({5,11,3,13},40)==roller::Roll,"исключённый Legacy рероллит пояс, который правило оставило бы");
+}
+
 void testSummary() {
+    // история трейда отдаёт валюту строкой «divine»; «Div» — то же divine в другом написании
+    check(sales::isDivine("divine") && sales::isDivine("Divine") && sales::isDivine("Div"),"divine узнаётся в любом написании");
+    check(!sales::isDivine("chaos") && !sales::isDivine("") && !sales::isDivine("exalted"),"прочие валюты и пустая — не divine");
     std::vector<FakeSale> sales={
-        {"u1","Div",240.8,164},   // +76.8
-        {"u1","Div",36,0},        // без базы — в сумму не входит
-        {"u1","Chaos",500,100},   // не Div — в сумму не входит и «без базы» не считается
-        {"u2","Div",10,30},       // -20
-        {"","Div",100,40},        // +60, «без аккаунта»
+        {"u1","divine",240.8,164},   // +76.8
+        {"u1","divine",36,0},        // без базы — в сумму не входит
+        {"u1","Chaos",500,100},      // не divine — в сумму не входит и «без базы» не считается
+        {"u2","Div",10,30},          // -20
+        {"","divine",100,40},        // +60, «без аккаунта»
+        {"u3","chaos",10,0},         // не divine и без базы — «без базы» не считается
     };
     auto rows=sales::summarize(sales);
-    check(rows.size()==3,"три владельца");
+    check(rows.size()==4,"четыре владельца");
     // 240.8-164 в double даёт 76.79999999999998: сравниваем с допуском, а не побитово
     const auto closeTo=[](double a,double b){ return std::abs(a-b)<1e-9; };
-    check(rows[0].owner=="u1" && rows[0].sales==3 && closeTo(rows[0].profit,76.8) && rows[0].noBase==1,
-          "u1: три продажи, профит только по Div с базой, одна без базы");
+    check(rows[0].owner=="u1" && rows[0].sales==3 && closeTo(rows[0].profit,76.8) && rows[0].noBase==1 && rows[0].priced==1,
+          "u1: три продажи, профит только по divine с базой, одна без базы");
     check(rows[1].owner=="u2" && closeTo(rows[1].profit,-20),"u2: отрицательный профит");
-    check(rows[2].owner=="","пустой владелец последним");
-    check(closeTo(rows[2].profit,60),"«без аккаунта» считает профит от базы");
+    check(rows[2].owner=="u3" && rows[2].sales==1 && rows[2].noBase==0 && rows[2].priced==0 && closeTo(rows[2].profit,0),
+          "продажа не в divine не считается ни профитом, ни «без базы»");
+    check(rows[3].owner=="","пустой владелец последним");
+    check(closeTo(rows[3].profit,60),"«без аккаунта» считает профит от базы");
 
     FakeSale known;
     sales::fillKnown(known,sales[0]);
@@ -615,6 +668,18 @@ void testRuleOrder() {
     std::vector<int> shortConflicts(2,0); out.assign(9,7);
     roller::orderRules(rules.rules,shortConflicts,roller::RuleSortByConflicts,out);
     check(out.empty(),"несовпадение размеров conflicts отклоняется");
+    {   // конфликты — первый ключ, метка изменения — второй: при равных конфликтах порядок по метке
+        roller::Rules three;
+        for (int i=0;i<3;++i) three.addRule({1+i,10+i},30,false,false);
+        three.rules[0].changed=300; three.rules[1].changed=100; three.rules[2].changed=200;
+        std::vector<int> same(3,2),order;
+        roller::orderRules(three.rules,same,roller::RuleSortByConflicts,order);
+        check((order==std::vector<int>{0,2,1}),"при равных конфликтах сортировка по метке изменения");
+        // метка выше INT_MAX не должна становиться отрицательной
+        three.rules[0].changed=4294967295u; three.rules[2].changed=200; three.rules[1].changed=0;
+        roller::orderRules(three.rules,same,roller::RuleSortByChanged,order);
+        check((order==std::vector<int>{0,2,1}),"метка у границы unsigned сортируется как беззнаковая");
+    }
 }
 
 void testExcludedStillWins() {
@@ -693,6 +758,9 @@ int main() {
     testExcludedStillWins();
     testRuleOrder();
     testSummary();
+    testStampRoundTrip();
+    testAutoFixKeepsStamp();
+    testExcludedBeatsKeepingRule();
     testJournal();
     testJournalFiles();
     testLower();

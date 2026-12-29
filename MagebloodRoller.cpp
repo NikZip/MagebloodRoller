@@ -153,6 +153,26 @@ std::string formatAmount(double value) {
 }
 // Сумма с явным знаком: форматAmount сам ставит минус, плюс добавляем только положительному.
 std::string signedAmount(double value) { return value>=0 ? std::string("+")+formatAmount(value) : formatAmount(value); }
+// Состав пояса крашеными именами с переносом по ширине: четыре полных имени в ячейку не помещаются
+// и без переноса обрезались бы. Повторы id показываются повторами — они и есть дубли пояса.
+void drawChips(const roller::Legacy& values,float width) {
+    float used=0;
+    bool first=true;
+    for (int id:values) {
+        if (id<0) break;
+        const std::string name(roller::nameOf(id));
+        if (name.empty()) continue;
+        const float textWidth=ImGui::CalcTextSize(name.c_str()).x;
+        if (!first && used+4.0f+textWidth>width) { ImGui::NewLine(); used=0; first=true; }
+        if (!first) ImGui::SameLine(0.0f,4.0f);
+        const unsigned rgb=roller::rgbOf(id);
+        if (rgb) ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(float((rgb>>16)&0xFF)/255.0f,float((rgb>>8)&0xFF)/255.0f,float(rgb&0xFF)/255.0f,1.0f));
+        ImGui::TextUnformatted(name.c_str());
+        if (rgb) ImGui::PopStyleColor();
+        used+=textWidth+4.0f;
+        first=false;
+    }
+}
 
 std::string currencyName(int index) {
     switch (index) {
@@ -441,14 +461,21 @@ class Roller final : public PluginSDK::Plugin {
                     catch (...) { syncStatus="Не удалось сохранить firebase.dp"; }
                 }
                 for (auto& row:result.prices) historyPrices[row.first]=row.second;
+                const auto nicksBefore=historyNicks;
                 for (auto& row:result.nicks) historyNicks[row.first]=row.second;
+                const bool nicksChanged=historyNicks!=nicksBefore;
                 auto before=historySales.size();
-                history::merge(historySales,historyKeys,result.remote);
-                if (historySales.size()!=before) {
+                const int touched=history::merge(historySales,historyKeys,result.remote);
+                // кэш пишем и когда изменилось только содержимое: merge дополняет уже известные
+                // продажи владельцем и базой, не меняя число записей
+                bool cacheFailed=false;
+                if (touched>0 || nicksChanged) {
                     try { history::saveCache(dataFolder,historySales,historyNicks); }
-                    catch (...) { syncStatus="Не удалось записать sales_cache.json"; }
+                    catch (...) { cacheFailed=true; }
                 }
-                syncStatus="Firebase: синхронизировано"+(result.patched?(", выгружено "+std::to_string(result.patched)):"")+
+                // неудачу записи не затираем строкой об успехе
+                syncStatus=cacheFailed?"Не удалось записать sales_cache.json":
+                    "Firebase: синхронизировано"+(result.patched?(", выгружено "+std::to_string(result.patched)):"")+
                     ", продаж всего "+std::to_string(historySales.size());
                 syncNext=now+1200000;
                 dbgLog("firebase: успех, новых +"+std::to_string(historySales.size()-before)+", выгружено "+std::to_string(result.patched));
@@ -493,9 +520,13 @@ class Roller final : public PluginSDK::Plugin {
                 dbgLog("ошибка: "+result.error);
             } else {
                 auto before=historySales.size();
-                auto base=market.base?*market.base:0;
-                for (auto& sale:result.sales) { if (!sale.base) sale.base=base; if (sale.owner.empty()) sale.owner=account.uid; }
+                const auto base=market.base?*market.base:0;
+                for (auto& sale:result.sales) if (sale.owner.empty()) sale.owner=account.uid;
                 history::merge(historySales,historyKeys,result.sales);
+                // текущая цена базы — это оценка для действительно новых продаж. Известной продаже
+                // она не пишется: иначе сегодняшняя цена становилась бы «историей» и профит
+                // считался бы от неё, хотя исторической базы не было
+                for (size_t i=before;i<historySales.size();++i) if (!historySales[i].base) historySales[i].base=base;
                 historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
                 historyNext=now+1200000;
                 try { history::saveCache(dataFolder,historySales,historyNicks); }
@@ -1065,6 +1096,14 @@ public:
         }
         const bool idle=phase==Idle;
         const ImVec4 red(1.0f,0.62f,0.56f,1.0f), green(0.56f,0.85f,0.70f,1.0f);
+        // CollapsingHeader с указателем — это флаг видимости с крестиком, а не раскрытие:
+        // секция исчезала бы навсегда. Раскрытие задаём SetNextItemOpen и сохраняем по изменению.
+        auto section=[&](const char* label,bool& open){
+            ImGui::SetNextItemOpen(open,ImGuiCond_Once);
+            const bool shown=ImGui::CollapsingHeader(label);
+            if (shown!=open) { open=shown; SaveSettings(); }
+            return shown;
+        };
         int toRoll=0, toKeep=0;
         for (auto& b:belts) {
             if (!b.readable || !b.eligible) continue;
@@ -1213,7 +1252,7 @@ public:
                 if (rgb) ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(float((rgb>>16)&0xFF)/255.0f,float((rgb>>8)&0xFF)/255.0f,float(rgb&0xFF)/255.0f,1.0f));
                 return rgb!=0;
             };
-            if (ImGui::CollapsingHeader("Всегда исключать",&sectionExcOpen)) {
+            if (section("Всегда исключать",sectionExcOpen)) {
                 ImGui::Indent(8.0f);
                 for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
                     auto entry=knownLegacy[i];
@@ -1242,7 +1281,7 @@ public:
                 for (const auto& t:tokens) if (lower.find(t)==std::string::npos) return false;
                 return true;
             };
-            if (ImGui::CollapsingHeader("Новое правило",&sectionNewOpen)) {
+            if (section("Новое правило",sectionNewOpen)) {
                 ImGui::Indent(8.0f);
                 ImGui::PushID("ruleEditor");
                 std::vector<int> pickedIds;
@@ -1261,8 +1300,9 @@ public:
                     if (colored) ImGui::PopStyleColor();
                     if (disable) ImGui::EndDisabled();
                 }
-                // «этот состав» закрывает все четыре слота, поэтому при меньшем числе флаконов недоступен
-                const int effective=int(pickedIds.size())>=4?comboMode:2;
+                // «этот состав» закрывает все четыре слота, поэтому при меньшем числе флаконов
+                // недоступен только он: «без дублей» и «содержит» работают с любым числом Legacy
+                const int effective=(comboMode==0 && int(pickedIds.size())<4)?2:comboMode;
                 const bool exact=effective==0;
                 const bool noDup=effective==1;
                 ImGui::TextUnformatted("Роллить до:");
@@ -1307,7 +1347,7 @@ public:
                     ImGui::TextDisabled("· %s · до %d%%",
                         exact?"этот состав целиком":noDup?"состав, пояс без дублей":"любой пояс с этим составом",comboThrough);
                     if (pickedCombo.valid()) ImGui::Text("покрывает %d групп",sales::coverageCount(rules,pickedCombo));
-                    if (comboMode!=effective) ImGui::TextColored(green,"«этот состав» нужен ровно 4 флакона — применится «содержит»");
+                    if (effective!=comboMode) ImGui::TextColored(green,"«этот состав» нужен ровно 4 флакона — применится «содержит»");
                 }
                 if (ImGui::Button("Добавить правило")) {
                     if (pickedIds.empty()) comboHint="Выберите Legacy";
@@ -1319,7 +1359,7 @@ public:
                 ImGui::PopID();
                 ImGui::Unindent(8.0f);
             }
-            if (ImGui::CollapsingHeader("Правила",&sectionRulesOpen)) {
+            if (section("Правила",sectionRulesOpen)) {
                 ImGui::Spacing();
                 ImGui::SetNextItemWidth(235.0f);
                 ImGui::InputText("Поиск##ruleSearch",ruleSearch,sizeof(ruleSearch));
@@ -1455,7 +1495,7 @@ public:
                         if (conflictPerRule[i]>0) {
                             std::string label="зароллит продажи: "+std::to_string(conflictPerRule[i])+"##sales";
                             ImGui::PushStyleColor(ImGuiCol_Text,red);
-                            if (ImGui::SmallButton(label.c_str())) { saleFilter=roller::keyOf(rule); saleTab=0; saleJump=true; }
+                            if (ImGui::SmallButton(label.c_str())) { saleFilter=roller::keyOf(rule); saleTab=0; saleJump=true; sectionSalesOpen=true; }
                             ImGui::PopStyleColor();
                         } else {
                             ImGui::TextDisabled("продаж не задевает");
@@ -1482,7 +1522,8 @@ public:
                 }
                 if (saleJump) { saleJump=false; ImGui::SetScrollHereY(0.0f); }
             }
-            if (ImGui::CollapsingHeader("Продажи",&sectionSalesOpen)) {
+            const bool salesOpen=section("Продажи",sectionSalesOpen);
+            if (salesOpen) {
                 ImGui::Indent(8.0f);
                 int filterRule=-1;
                 if (saleFilter) {
@@ -1581,9 +1622,10 @@ public:
                     else ImGui::TextDisabled("Защищённых продаж нет");
                 }
                 ImGui::EndChild();
-                ImGui::EndDisabled();
                 ImGui::Unindent(8.0f);
             }
+            // EndDisabled вне условия: при свёрнутой секции «Продажи» стек ImGui иначе не закрывается
+            ImGui::EndDisabled();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Рюкзак")) {
@@ -1711,7 +1753,7 @@ public:
             }
             ImGui::Text("Загружено продаж из истории: %d",int(historySales.size()));
             if (!historyStatus.empty()) ImGui::TextDisabled("%s",historyStatus.c_str());
-            if (ImGui::CollapsingHeader("Продажи по пользователям",&sectionHistOpen)) {
+            if (section("Продажи по пользователям",sectionHistOpen)) {
                 ImGui::Indent(8.0f);
                 auto sorted=historySales;
                 std::ranges::sort(sorted,[](const auto& a,const auto& b){return a.time>b.time;});
@@ -1720,48 +1762,54 @@ public:
                 auto rows=sales::summarize(historySales);
                 if (rows.empty()) ImGui::TextDisabled("Продаж ещё нет");
                 else {
+                    int noBaseTotal=0;
+                    for (const auto& row:rows) noBaseTotal+=row.noBase;
+                    ImGui::TextDisabled("%d пользователя · %d продаж · без базы: %d",
+                        int(rows.size()),int(historySales.size()),noBaseTotal);
                     // ячейки фиксированной ширины: появление четвёртого пользователя не переворачивает вёрстку
                     const float avail=ImGui::GetContentRegionAvail().x;
                     const int cells=avail>=760?3:(avail>=500?2:1);
-                    const float cellWidth=(avail-float(cells-1)*12.0f)/float(cells);
+                    const float gap=12.0f;
+                    const float cellWidth=(avail-float(cells-1)*gap)/float(cells);
+                    const float originX=ImGui::GetCursorPosX();
                     auto nickFor=[&](const std::string& owner){
                         if (owner.empty()) return std::string("Без аккаунта");
                         auto it=historyNicks.find(owner);
                         if (it!=historyNicks.end() && !it->second.empty()) return it->second;
                         return owner.substr(0,8);
                     };
-                    // сколько «показать ещё» нажато в каждой ячейке: 20 продаж за один нажатие
-                    auto shown=[&](const std::string& owner){ return size_t(histShown[owner])*20; };
                     for (size_t r=0;r<rows.size();r+=size_t(cells)) {
+                        // шапка над прокруткой: при прокрутке тела имя и общий профит остаются на месте
                         for (int c=0;c<cells && r+size_t(c)<rows.size();++c) {
                             const auto& row=rows[r+size_t(c)];
-                            if (c) ImGui::SameLine();
-                            ImGui::PushID(row.owner.empty()?"ownerless":row.owner.c_str());
-                            ImGui::BeginChild("##user",ImVec2(cellWidth,230.0f),true);
+                            ImGui::SetCursorPosX(originX+float(c)*(cellWidth+gap));
+                            ImGui::PushID(c);
                             ImGui::TextUnformatted(nickFor(row.owner).c_str());
-                            ImGui::PushStyleColor(ImGuiCol_Text,row.profit>0?green:(row.profit<0?red:ImGui::GetStyleColorVec4(ImGuiCol_Text)));
-                            const std::string total=signedAmount(row.profit);
-                            ImGui::Text("Общий профит: %s",total.c_str());
-                            ImGui::PopStyleColor();
-                            ImGui::TextDisabled("%d продаж · без базы: %d",row.sales,row.noBase);
-                            ImGui::Separator();
+                            ImGui::SameLine(originX+float(c)*(cellWidth+gap)+cellWidth-ImGui::CalcTextSize(
+                                row.priced?signedAmount(row.profit).c_str():"—").x);
+                            if (row.priced) ImGui::PushStyleColor(ImGuiCol_Text,row.profit>0?green:(row.profit<0?red:ImGui::GetStyleColorVec4(ImGuiCol_Text)));
+                            ImGui::TextUnformatted(row.priced?signedAmount(row.profit).c_str():"—");
+                            if (row.priced) ImGui::PopStyleColor();
+                            ImGui::PopID();
+                        }
+                        for (int c=0;c<cells && r+size_t(c)<rows.size();++c) {
+                            const auto& row=rows[r+size_t(c)];
+                            // ключ ячейки — индекс в строке, а не uid: пустой владелец и uid «ownerless»
+                            // иначе получили бы один и тот же идентификатор окна
+                            ImGui::SetCursorPosX(originX+float(c)*(cellWidth+gap));
+                            ImGui::PushID(int(r+size_t(c)));
+                            ImGui::BeginChild("##user",ImVec2(cellWidth,210.0f),true);
                             const auto& list=byOwner[row.owner];
-                            const size_t from=shown(row.owner);
-                            const size_t limit=(std::min)(list.size(),from+20);
-                            for (size_t i=from;i<limit;++i) {
+                            const size_t limit=(std::min)(list.size(),size_t(20)*size_t(histShown[row.owner]+1));
+                            for (size_t i=0;i<limit;++i) {
                                 const auto& sale=*list[i];
-                                auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
-                                if (sale.base>0) {
-                                    const double profit=sale.amount-sale.base;
-                                    const std::string effect=sale.effect>=0?" · "+std::to_string(sale.effect)+"%":"";
-                                    const std::string gain=signedAmount(profit);
-                                    ImGui::TextDisabled("%s  %s %s  %s%s",when.c_str(),formatAmount(sale.amount).c_str(),
-                                        sale.currency.c_str(),gain.c_str(),effect.c_str());
-                                } else {
-                                    ImGui::TextDisabled("%s  %s %s  база неизвестна",when.c_str(),
-                                        formatAmount(sale.amount).c_str(),sale.currency.c_str());
-                                }
-                                if (sale.hasLegacy) ImGui::TextDisabled("  %s",describeSorted(sale.legacy).c_str());
+                                const auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
+                                const std::string effect=sale.effect>=0?" · "+std::to_string(sale.effect)+"%":"";
+                                const bool priced=sale.base>0 && sales::isDivine(sale.currency);
+                                const std::string gain=priced?signedAmount(sale.amount-sale.base):"—";
+                                ImGui::TextDisabled("%s  %s %s  %s%s",when.c_str(),formatAmount(sale.amount).c_str(),
+                                    sale.currency.c_str(),gain.c_str(),effect.c_str());
+                                if (sale.hasLegacy) drawChips(sale.legacy,cellWidth-24.0f);
                             }
                             if (list.size()>limit) {
                                 const std::string more="Показать ещё (осталось "+std::to_string(list.size()-limit)+")##more";
@@ -1770,6 +1818,7 @@ public:
                             ImGui::EndChild();
                             ImGui::PopID();
                         }
+                        ImGui::Dummy(ImVec2(0,210.0f+gap));
                     }
                 }
                 ImGui::Unindent(8.0f);

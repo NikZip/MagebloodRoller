@@ -2,8 +2,10 @@
 // Сводка продаж по владельцам и профит от цены базы. Без winrt: работает с любым типом
 // с полями owner, currency, amount, base — это позволяет тестировать сводку в Tests.cpp.
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sales {
@@ -13,10 +15,20 @@ struct SummaryRow {
     int sales=0;
     double profit=0;
     int noBase=0;
+    int priced=0;   // divine-продажи с известной базой: по ним и посчитан профит
 };
 
+// История трейда pathofexile2.com отдаёт валюту строкой «divine»; «Div» — то же самое в другом
+// написании. Пустая строка divine не считается: складывать неизвестную валюту в divine-профит нельзя.
+inline bool isDivine(std::string_view currency) {
+    std::string lower;
+    lower.reserve(currency.size());
+    for (char c:currency) lower+=char(std::tolower(static_cast<unsigned char>(c)));
+    return lower=="divine" || lower=="div";
+}
+
 // Профит продажи: цена минус база. Без положительной базы профит неизвестен — продажа
-// остаётся в списке, но в сумму не входит и считается «без базы».
+// остаётся в списке, но в сумму не входит.
 template<class Sale>
 double profitOf(const Sale& sale) {
     return sale.base>0 ? sale.amount-sale.base : 0;
@@ -30,7 +42,8 @@ std::vector<SummaryRow> summarize(const std::vector<Sale>& sales) {
         auto& row=byOwner[sale.owner];
         row.owner=sale.owner;
         ++row.sales;
-        if (sale.base>0) { if (sale.currency=="Div") row.profit+=profitOf(sale); }
+        if (!isDivine(sale.currency)) continue;   // прочая валюта не измеряется в divine и «без базы» не считается
+        if (sale.base>0) { row.profit+=profitOf(sale); ++row.priced; }
         else ++row.noBase;
     }
     std::vector<SummaryRow> rows;

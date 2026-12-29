@@ -249,15 +249,19 @@ inline Result sync(Account account,const std::string& email,const std::string& p
             for (const auto& row:user.Value().GetObject()) {
                 if (row.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
                 if (auto sale=deserialize(row.Value().GetObject())) {
-                    // владелец берётся из ключа пользователя: в самой записи его может не быть
-                    sale->owner=winrt::to_string(user.Key());
+                    // владелец берётся из ключа пользователя: в самой записи его может не быть.
+                    // Ключ проверяем до подстановки, иначе ветка с испорченным именем обошла бы лимит.
+                    const std::string uid=winrt::to_string(user.Key());
+                    if (!uid.empty() && uid.size()<=128) sale->owner=uid;
                     if (seen.insert(sale->key).second) result.remote.push_back(std::move(*sale));
                 }
             }
         }
         Json patch;
         for (const auto& sale:local)
-            if (!seen.count(sale.key)) {
+            // чужую продажу под своим uid не выгружаем: локальный список хранит всю историю группы,
+            // и пропавшая на сервере чужая запись иначе вернулась бы с нашим владельцем
+            if (!seen.count(sale.key) && (sale.owner.empty() || sale.owner==account.uid)) {
                 auto signed_=sale;
                 if (signed_.owner.empty()) signed_.owner=account.uid;
                 patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(signed_));

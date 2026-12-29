@@ -29,6 +29,7 @@ struct Sale {
     std::string currency;
     double base=0;
     std::string owner;   // uid владельца продажи из Firebase; пусто — «без аккаунта»
+    constexpr bool operator==(const Sale&) const=default;
 };
 
 inline std::string lower(std::string_view s) {
@@ -315,16 +316,26 @@ inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string&
     } catch (...) { error="Не удалось прочитать кэш продаж"; return {}; }
 }
 
-inline void merge(std::vector<Sale>& target,std::set<std::string>& keys,const std::vector<Sale>& incoming) {
+// Возвращает число записей, которые изменились или добавились: по этому значению вызывающий
+// решает, писать ли кэш — дополнение уже известной продажи число записей не меняет.
+inline int merge(std::vector<Sale>& target,std::set<std::string>& keys,const std::vector<Sale>& incoming) {
     std::map<std::string,std::size_t> index;
     for (std::size_t i=0;i<target.size();++i) index.emplace(target[i].key,i);
+    int touched=0;
     for (const auto& sale:incoming) {
         // известная продажа дополняется владельцем и базой: первая копия могла прийти без них
-        if (auto it=index.find(sale.key); it!=index.end()) { sales::fillKnown(target[it->second],sale); continue; }
+        if (auto it=index.find(sale.key); it!=index.end()) {
+            const auto before=target[it->second];
+            sales::fillKnown(target[it->second],sale);
+            if (target[it->second]!=before) ++touched;
+            continue;
+        }
         keys.insert(sale.key);
         index.emplace(sale.key,target.size());
         target.push_back(sale);
+        ++touched;
     }
+    return touched;
 }
 
 struct Result {

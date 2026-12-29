@@ -102,21 +102,22 @@ inline void orderRules(const std::vector<Rule>& rules,const std::vector<int>& co
     if (sort==RuleSortByConflicts && conflicts.size()!=count) return;
     out.reserve(count);
     for (size_t i=0;i<count;++i) out.push_back(int(i));
-    auto rank=[&](int index){ return sort==RuleSortByConflicts?conflicts[size_t(index)]:int(rules[size_t(index)].changed); };
-    // нулевой ранг держит порядок журнала, ненулевые равенства — больший индекс выше
+    // Первый ключ — конфликты (в этом режиме), второй — метка изменения. Нулевая метка держит
+    // порядок журнала; равные ненулевые — больший индекс выше. Метка сравнивается как unsigned:
+    // в int она стала бы отрицательной после 2038 года.
     auto before=[&](int left,int right){
-        const int a=rank(left),b=rank(right);
-        if (a!=b) return a>b;
+        if (sort==RuleSortByConflicts) {
+            const int a=conflicts[size_t(left)],b=conflicts[size_t(right)];
+            if (a!=b) return a>b;
+        }
+        const unsigned a=rules[size_t(left)].changed,b=rules[size_t(right)].changed;
+        if (a!=b) { if (a==0) return false; if (b==0) return true; return a>b; }
         if (a==0) return left<right;
         return left>right;
     };
-    // сортировка вставками: std::sort на vector MSVC не считает в constexpr-контексте
-    for (size_t i=1;i<out.size();++i) {
-        const int value=out[i];
-        size_t j=i;
-        while (j>0 && before(value,out[j-1])) { out[j]=out[j-1]; --j; }
-        out[j]=value;
-    }
+    // std::sort, а не вставная сортировка: список правил доходит до ~800 строк и пересорти
+    // каждый кадр. constexpr-ограничений у этой функции нет, поэтому std::sort допустим.
+    std::sort(out.begin(),out.end(),before);
 }
 struct Rules {
     std::vector<int> excluded{9,10,14};
