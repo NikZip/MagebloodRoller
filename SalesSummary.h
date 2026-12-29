@@ -34,16 +34,25 @@ double profitOf(const Sale& sale) {
     return sale.base>0 ? sale.amount-sale.base : 0;
 }
 
+template<class Sale>
+double baseAt(const Sale& sale,const std::map<std::string,double>& prices) {
+    if (sale.base>0) return sale.base;
+    if (prices.empty() || sale.time.empty()) return 0;
+    auto it=prices.upper_bound(sale.time);
+    return it==prices.begin()?0:std::prev(it)->second;
+}
+
 // Порядок строк: владельцы по алфавиту, «без аккаунта» (пустой owner) последним.
 template<class Sale>
-std::vector<SummaryRow> summarize(const std::vector<Sale>& sales) {
+std::vector<SummaryRow> summarize(const std::vector<Sale>& sales,const std::map<std::string,double>& prices={}) {
     std::map<std::string,SummaryRow> byOwner;
     for (const auto& sale:sales) {
         auto& row=byOwner[sale.owner];
         row.owner=sale.owner;
         ++row.sales;
         if (!isDivine(sale.currency)) continue;   // прочая валюта не измеряется в divine и «без базы» не считается
-        if (sale.base>0) { row.profit+=profitOf(sale); ++row.priced; }
+        const auto base=baseAt(sale,prices);
+        if (base>0) { row.profit+=sale.amount-base; ++row.priced; }
         else ++row.noBase;
     }
     std::vector<SummaryRow> rows;

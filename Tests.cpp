@@ -558,7 +558,7 @@ void testJournal() {
     }
 }
 
-struct FakeSale { std::string owner,currency; double amount=0,base=0; };
+struct FakeSale { std::string owner,currency; double amount=0,base=0; std::string time; };
 
 // Метка изменения переживает запись: иначе колонка «Изменено» всегда пустая, а тесты молчат.
 void testStampRoundTrip() {
@@ -744,7 +744,93 @@ void testLower() {
 
 }  // namespace
 
+#include "SalesSync.h"
+
+void testFirebase() {
+    using namespace salesync;
+    winrt::init_apartment();
+    std::string prices="\"\"",written;
+    bool deny=false;
+    auto send=[&](const wchar_t*,std::wstring_view method,const std::wstring& path,const std::string& data,const wchar_t*) -> Response {
+        if (path.starts_with(usersPath+L".json?")) return {200,R"({"a":{"nick":"Sing"},"b":{"nick":"NikZip"}})"};
+        if (path.starts_with(groupPath+L".json?")) return {200,"null"};
+        if (path.starts_with(pricesPath+L".json?")) {
+            if (method==L"GET") return {200,prices};
+            if (deny) throw HttpError(403,"HTTP 403");
+            written=data;
+            return {204,{}};
+        }
+        throw std::runtime_error("unexpected path");
+    };
+    auto run=[&](double value=0) {
+        Result r;
+        r.account.uid="a";
+        syncData(r,{}, {"2026-12-29T15:00:00Z",value},send);
+        return r;
+    };
+    pricing::Market market;
+    market.pendingLeague=market.league="Standard";
+    market.pendingBase=true;
+    std::promise<pricing::Reply> response;
+    market.task=response.get_future();
+    pricing::Reply reply;
+    reply.amount=130;
+    response.set_value(reply);
+    market.finish(1000);
+    check(market.base==130 && market.baseNext==601000 && market.freshBase,"fresh trade sample");
+    check(pricing::needsMarket(false,true,false) && !pricing::needsMarket(false,false,true) && pricing::needsMarket(true,false,true),"background market independent of bag and overlay");
+    PriceQueue queue;
+    queue.offer({"first",120});
+    auto first=queue.take();
+    queue.offer({"second",125});
+    queue.ack(first.time);
+    check(queue.ready && queue.take().value==125,"new price survives previous request");
+    queue.ack("");
+    check(!queue.ready && queue.take().time=="second","retry retains timestamp without immediate loop");
+    queue.ack("second");
+    check(queue.take().time.empty(),"acknowledged sample not repeated");
+    auto r=run();
+    check(r.error.empty() && r.nicks["b"]=="NikZip" && r.prices.empty(),"empty string prices retains nicks");
+    prices="null";
+    check(run().error.empty(),"missing prices allowed");
+    prices="false";
+    r=run();
+    check(!r.error.empty() && r.nicks["a"]=="Sing","bad prices isolated");
+    prices=R"({"oldUser":{"old":1},"2026-12-29T14:00:00Z":125})";
+    r=run(125);
+    check(r.prices.size()==1 && written.empty(),"unchanged price is not uploaded");
+    deny=true;
+    r=run(130);
+    check(r.error.find("403")!=std::string::npos && r.nicks.size()==2 && r.prices.size()==1,"failed PATCH visible without losing data");
+    deny=false;
+    r=run(*market.base);
+    check(!written.empty() && parse(written).GetNamedNumber(L"2026-12-29T15:00:00Z")==130 && r.prices.size()==2,"new sample saved and applied");
+    written.clear();
+    prices=R"({"2026-12-29T19:00:00Z":150,"invalid":900})";
+    check(run(130).prices.contains("2026-12-29T15:00:00Z") && !written.empty(),"future local timestamps cannot suppress UTC upload");
+    Result denied;
+    int calls=0;
+    syncData(denied,{history::Sale{}},{},[&](const wchar_t*,std::wstring_view method,const auto&,const std::string&,const wchar_t*) -> Response {
+        if (method==L"PATCH") ++calls;
+        throw HttpError(403,"denied");
+    });
+    check(!calls && denied.unauthorized,"failed read never uploads sales");
+    history::Sale sale;
+    sale.amount=160;
+    sale.currency="divine";
+    sale.time="2026-12-29T13:59:59Z";
+    check(sales::baseAt(sale,r.prices)==0,"no future price");
+    sale.time="2026-12-29T14:00:00Z";
+    check(sales::baseAt(sale,r.prices)==125,"exact price timestamp");
+    sale.time="2026-12-29T14:59:59Z";
+    check(sales::summarize(std::vector{sale},r.prices).front().profit==35,"summary uses preceding price");
+    sale.base=100;
+    check(sales::baseAt(sale,r.prices)==100,"sale base wins");
+    winrt::uninit_apartment();
+}
+
 int main() {
+    testFirebase();
     testGoldenDigest();
     testBeltTable();
     testDecideMatrix();

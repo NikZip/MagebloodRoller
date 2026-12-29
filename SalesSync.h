@@ -155,7 +155,7 @@ inline Response request(const wchar_t* target,const wchar_t* method,const std::w
 
 inline std::string form(const std::string& value) {
     auto encoded=pricing::encode(value);
-    return std::string(encoded.begin(),encoded.end());
+    return winrt::to_string(encoded);
 }
 
 inline Json parse(const std::string& body) {
@@ -209,7 +209,7 @@ inline Account authenticate(const Account& account,const std::string& email,cons
 
 inline std::string isoNow() {
     SYSTEMTIME st;
-    GetLocalTime(&st);
+    GetSystemTime(&st);
     wchar_t buf[32];
     swprintf(buf,32,L"%04d-%02d-%02dT%02d:%02d:%02dZ",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
     return winrt::to_string(buf);
@@ -222,11 +222,29 @@ struct Result {
     std::map<std::string,std::string> nicks;   // uid → ник; при неудаче остаётся пустым
     int patched=0;
     std::string error;
-    bool unauthorized=false;
+    bool unauthorized=false,authenticated=false;
+    std::string acknowledged;
+    void fail(const std::string& message) {
+        if (!error.empty()) error+="; ";
+        error+=message;
+    }
 };
 
+struct Sample { std::string time; double value=0; };
+
+struct PriceQueue {
+    Sample pending;
+    bool ready=false;
+    void offer(Sample sample) { pending=std::move(sample); ready=true; }
+    Sample take() { ready=false; return pending; }
+    void ack(const std::string& time) { if (time==pending.time) pending={}; }
+};
+
+template<class Send>
+void syncData(Result& result,const std::vector<history::Sale>& local,const Sample& sample,Send send);
+
 inline Result sync(Account account,const std::string& email,const std::string& password,
-                   const std::vector<history::Sale>& local,double base=0) {
+                   const std::vector<history::Sale>& local,Sample sample) {
     Result result;
     struct Apartment {
         Apartment(){winrt::init_apartment();}
@@ -239,11 +257,31 @@ inline Result sync(Account account,const std::string& email,const std::string& p
       catch (const std::runtime_error& e) { result.error=e.what(); return result; }
       catch (const winrt::hresult_error& e) { result.error="Firebase: вход — "+winrt::to_string(e.message()); return result; }
       catch (...) { result.error="Не удалось обработать вход Firebase"; return result; }
-    try {
-        auto auth=L".json?auth="+pricing::encode(account.token);
-        auto body=request(host,L"GET",groupPath+auth,{},L"Accept: application/json\r\n").body;
+    result.authenticated=true;
+    syncData(result,local,sample,request);
+    return result;
+}
+
+template<class Send>
+void syncData(Result& result,const std::vector<history::Sale>& local,const Sample& sample,Send send) {
+    const auto& account=result.account;
+    const auto auth=L".json?auth="+pricing::encode(account.token);
+    auto attempt=[&](std::string stage,auto action) {
+        try { action(); return true; }
+        catch (const HttpError& e) { result.unauthorized|=e.unauthorized; result.fail(stage+e.what()); }
+        catch (const winrt::hresult_error& e) { result.fail(stage+winrt::to_string(e.message())); }
+        catch (const std::exception& e) { result.fail(stage+e.what()); }
+        catch (...) { result.fail(stage+"ошибка данных"); }
+        return false;
+    };
+    auto read=[&](const std::wstring& path) {
+        auto body=send(host,L"GET",path+auth,{},L"Accept: application/json\r\n").body;
+        return body=="null" || body=="\"\"" ? Json{} : parse(body);
+    };
+    attempt("Продажи: ",[&] {
+        auto remote=read(groupPath);
         std::set<std::string> seen;
-        auto remote=parse(body.empty()||body=="null"?std::string("{}"):body);
+
         for (const auto& user:remote) {
             if (user.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
             for (const auto& row:user.Value().GetObject()) {
@@ -267,41 +305,39 @@ inline Result sync(Account account,const std::string& email,const std::string& p
                 patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(signed_));
             }
         if (patch.Size()) {
-            result.patched=int(patch.Size());
-            request(host,L"PATCH",groupPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
+            send(host,L"PATCH",groupPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
                 winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
+            result.patched=int(patch.Size());
         }
-        auto priceBody=request(host,L"GET",pricesPath+auth,{},L"Accept: application/json\r\n").body;
-        auto priceJson=parse(priceBody.empty()||priceBody=="null"?std::string("{}"):priceBody);
-        for (const auto& row:priceJson) {
-            // только плоская общая карта timestamp→цена; старые per-user узлы prices/<uid> игнорируются
-            if (row.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Number) continue;
-            result.prices[winrt::to_string(row.Key())]=row.Value().GetNumber();
-        }
-    } catch (const HttpError& e) { result.error=e.what(); result.unauthorized=e.unauthorized; }
-      catch (const std::runtime_error& e) { result.error=e.what(); }
-      catch (const winrt::hresult_error& e) { result.error="Firebase: данные — "+winrt::to_string(e.message()); }
-      catch (...) { result.error="Не удалось обработать данные Firebase"; }
-    // ники — украшение: сбой здесь не превращается в ошибку синхронизации, продажи уже загружены
-    try {
-        const auto userAuth=L".json?auth="+pricing::encode(account.token);
-        auto userBody=request(host,L"GET",usersPath+userAuth,{},L"Accept: application/json\r\n").body;
-        auto userJson=parse(userBody.empty()||userBody=="null"?std::string("{}"):userBody);
-        for (const auto& user:userJson) {
-            if (user.Value().ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) continue;
-            const std::string nick=winrt::to_string(user.Value().GetObject().GetNamedString(L"nick",L""));
+    });
+    using Type=winrt::Windows::Data::Json::JsonValueType;
+    attempt("Ники: ",[&] {
+        for (const auto& user:read(usersPath)) {
+            if (user.Value().ValueType()!=Type::Object) continue;
+            const auto nick=winrt::to_string(user.Value().GetObject().GetNamedString(L"nick",L""));
             if (!nick.empty() && nick.size()<=64) result.nicks.emplace(winrt::to_string(user.Key()),nick);
         }
-    } catch (...) {}
-    try {
-        if (base>0 && (result.prices.empty() || result.prices.rbegin()->second!=base)) {
-            Json patch;
-            patch.SetNamedValue(winrt::to_hstring(saleId(isoNow())),Value::CreateNumberValue(base));
-            // цена общая: один узел в корне prices, timestamp→цена, независимо от того, кто синхронизировал
-            request(host,L"PATCH",pricesPath+L".json?auth="+pricing::encode(account.token)+L"&print=silent",
-                winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
+    });
+    if (!attempt("Чтение цен: ",[&] {
+        for (const auto& row:read(pricesPath)) {
+            if (row.Value().ValueType()!=Type::Number) continue;
+            const double price=row.Value().GetNumber();
+            const auto time=winrt::to_string(row.Key());
+            if (time.size()==20 && time[10]=='T' && time.back()=='Z' && price>0 && price<1000000)
+                result.prices[time]=price;
         }
-    } catch (...) {}
-    return result;
+    })) return;
+    if (sample.time.empty() || !(sample.value>0 && sample.value<1000000)) return;
+    attempt("Запись цены: ",[&] {
+        const auto next=result.prices.upper_bound(sample.time);
+        if (next==result.prices.begin() || (std::prev(next)->first!=sample.time && std::prev(next)->second!=sample.value)) {
+            Json patch;
+            patch.SetNamedValue(winrt::to_hstring(sample.time),Value::CreateNumberValue(sample.value));
+            send(host,L"PATCH",pricesPath+auth+L"&print=silent",
+                winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
+            result.prices[sample.time]=sample.value;
+        }
+        result.acknowledged=sample.time;
+    });
 }
 }

@@ -157,7 +157,12 @@ inline Reply lookup(std::string league,Filter filter,std::string route,const std
     r.elapsed=GetTickCount64()-started;
     return r;
 }
+inline bool needsMarket(bool showPrices,bool connected,bool bagReady) {
+    return connected || (showPrices && bagReady);
+}
+
 struct Market {
+    bool freshBase=false;
     struct Quote {Filter filter;std::optional<double> amount;uint64_t expires;};
     std::vector<Quote> cache;
     std::optional<double> base;
@@ -231,7 +236,10 @@ struct Market {
         next=now+(r.offline||r.rate?4000:r.delay);error=r.error;
         if (pendingBase) {
             if (pendingLeague==league) {
-                if (error.empty()) base=r.amount;
+                if (error.empty()) {
+                    base=r.amount;
+                    freshBase=base && *base>0 && *base<1000000;
+                }
                 baseNext=now+(error.empty()?600000:r.delay);
             }
             return;
@@ -245,7 +253,7 @@ struct Market {
             }
         } else if (pendingLeague==league) cache.push_back({pending,r.amount,now+600000});
     }
-    void select(std::string value){league=std::move(value);cache.clear();error.clear();base.reset();baseNext=0;}
+    void select(std::string value){league=std::move(value);cache.clear();error.clear();base.reset();freshBase=false;baseNext=0;}
     const Quote* find(const Filter& f,uint64_t now) const {
         for (auto& q:cache) if (q.filter==f && now<q.expires) return &q;
         return nullptr;
@@ -277,8 +285,8 @@ struct Market {
         }
         return "429 "+std::to_string(earliest/60)+":"+(earliest%60<10?"0":"")+std::to_string(earliest%60);
     }
-    template<class Belts> void update(const Belts& belts,const roller::Rules& rules,uint64_t now) {
-        finish(now);
+    template<class Belts> void update(const Belts& belts,const roller::Rules& rules,uint64_t now,bool quoteBelts) {
+        if (!quoteBelts && !leagues.empty() && now<baseNext) return;
         if (task.valid() || now<next) return;
         auto selected=pick(now);
         if (selected==pool.size()) return;

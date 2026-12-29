@@ -388,12 +388,12 @@ class Roller final : public PluginSDK::Plugin {
                 draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,exact?IM_COL32(80,255,110,255):IM_COL32(255,225,45,255),text.c_str());
             }
             const history::Sale* sold=history::bestFor(historySales,belt.values,belt.effect);
-            if (sold && (sold->currency.empty()||history::lower(sold->currency)=="divine")) {
+            if (sold && sales::isDivine(sold->currency)) {
                 // оверлей показывает профит от базы и эффект; без известной базы профит не посчитать
                 std::string text;
                 ImU32 color=IM_COL32(255,255,255,255);
-                if (sold->base>0) {
-                    const double profit=sold->amount-sold->base;
+                if (const auto base=resolveBase(*sold); base>0) {
+                    const double profit=sold->amount-base;
                     text=signedAmount(profit);
                     if (sold->effect>=0) text+="/"+std::to_string(sold->effect)+"%";
                     color=profit>0?IM_COL32(110,255,140,255):(profit<0?IM_COL32(255,110,110,255):IM_COL32(255,255,255,255));
@@ -446,20 +446,28 @@ class Roller final : public PluginSDK::Plugin {
     uint64_t syncNext=0;
     std::string syncStatus;
     char fbKey[160]{},fbEmail[256]{},fbPassword[514]{};
+    salesync::PriceQueue priceQueue;
+    bool discardSync=false;
     void syncTick(uint64_t now) {
+        if (market.freshBase && market.base) {
+            market.freshBase=false;
+            salesync::Sample sample{salesync::isoNow(),*market.base};
+            if (!account.uid.empty()) priceQueue.offer(sample);
+            else historyPrices[sample.time]=sample.value;
+        }
         if (syncTask.valid()) {
             if (syncTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
             auto result=syncTask.get();
-            account=std::move(result.account);
-            if (!result.error.empty()) {
+            if (discardSync) { discardSync=false; return; }
+            if (!result.authenticated) {
                 syncStatus=result.unauthorized?"Firebase: нет доступа. Проверьте Web API key и учётную запись":result.error;
                 syncNext=now+(result.unauthorized?1800000:300000);
                 dbgLog("firebase: "+result.error);
             } else {
-                if (!account.uid.empty()) {
-                    try { salesync::saveAccount(dataFolder,account); }
-                    catch (...) { syncStatus="Не удалось сохранить firebase.dp"; }
-                }
+                account=std::move(result.account);
+                priceQueue.ack(result.acknowledged);
+                try { salesync::saveAccount(dataFolder,account); }
+                catch (...) { result.fail("Не удалось сохранить firebase.dp"); }
                 for (auto& row:result.prices) historyPrices[row.first]=row.second;
                 const auto nicksBefore=historyNicks;
                 for (auto& row:result.nicks) historyNicks[row.first]=row.second;
@@ -473,27 +481,26 @@ class Roller final : public PluginSDK::Plugin {
                     try { history::saveCache(dataFolder,historySales,historyNicks); }
                     catch (...) { cacheFailed=true; }
                 }
-                // неудачу записи не затираем строкой об успехе
-                syncStatus=cacheFailed?"Не удалось записать sales_cache.json":
-                    "Firebase: синхронизировано"+(result.patched?(", выгружено "+std::to_string(result.patched)):"")+
-                    ", продаж всего "+std::to_string(historySales.size());
-                syncNext=now+1200000;
-                dbgLog("firebase: успех, новых +"+std::to_string(historySales.size()-before)+", выгружено "+std::to_string(result.patched));
+                if (cacheFailed) result.fail("Не удалось записать sales_cache.json");
+                syncStatus="Firebase: продаж "+std::to_string(historySales.size())+", новых "+std::to_string(historySales.size()-before)+
+                    ", выгружено "+std::to_string(result.patched)+", ников "+std::to_string(historyNicks.size())+
+                    ", цен "+std::to_string(historyPrices.size());
+                auto latest=historyPrices.upper_bound(salesync::isoNow());
+                if (latest!=historyPrices.begin()) syncStatus+=", база: "+formatAmount(std::prev(latest)->second)+" div";
+                if (!result.error.empty()) syncStatus+="\n"+result.error;
+                syncNext=now+(result.error.empty()?1200000:result.unauthorized?1800000:300000);
+                dbgLog(syncStatus);
             }
         }
-        if (syncTask.valid() || now<syncNext || account.uid.empty()) return;
-        try { syncTask=std::async(std::launch::async,salesync::sync,account,std::string(),std::string(),historySales,market.base?*market.base:0); }
+        if (syncTask.valid() || (!priceQueue.ready && now<syncNext) || account.uid.empty()) return;
+        try { syncTask=std::async(std::launch::async,salesync::sync,account,std::string(),std::string(),historySales,priceQueue.take()); }
         catch (...) { syncStatus="Не удалось запустить синхронизацию"; syncNext=now+60000; }
     }
     void dbgLog(const std::string& text) {
         if (dbg.is_open()) { dbg<<"history "<<text<<'\n'; dbg.flush(); }
     }
     double resolveBase(const history::Sale& sale) const {
-        if (sale.base>0) return sale.base;
-        if (historyPrices.empty() || sale.time.empty()) return 0;
-        auto it=historyPrices.upper_bound(sale.time);
-        if (it==historyPrices.begin()) return 0;
-        return (--it)->second;
+        return sales::baseAt(sale,historyPrices);
     }
     std::string historyLeague() const {
         if (!market.league.empty()) return market.league;
@@ -520,13 +527,9 @@ class Roller final : public PluginSDK::Plugin {
                 dbgLog("ошибка: "+result.error);
             } else {
                 auto before=historySales.size();
-                const auto base=market.base?*market.base:0;
                 for (auto& sale:result.sales) if (sale.owner.empty()) sale.owner=account.uid;
                 history::merge(historySales,historyKeys,result.sales);
-                // текущая цена базы — это оценка для действительно новых продаж. Известной продаже
-                // она не пишется: иначе сегодняшняя цена становилась бы «историей» и профит
-                // считался бы от неё, хотя исторической базы не было
-                for (size_t i=before;i<historySales.size();++i) if (!historySales[i].base) historySales[i].base=base;
+                for (size_t i=before;i<historySales.size();++i) historySales[i].base=resolveBase(historySales[i]);
                 historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
                 historyNext=now+1200000;
                 try { history::saveCache(dataFolder,historySales,historyNicks); }
@@ -1034,7 +1037,7 @@ public:
     void DrawUI() override {
         if (!loadError.empty()) return;
         auto now=GetTickCount64();
-        if (phase==Idle) market.finish(now);
+        market.finish(now);
         if (phase==Idle && ownsShift && !releaseShift()) return;
         if (!ctx()->ImGuiContext) {
             if (phase!=Idle) stop("Окно Fixer недоступно");
@@ -1082,8 +1085,9 @@ public:
                 dbg.flush();
             }
             if (phase!=Idle) advance(window,now);
-            if (showPrices && (market.leagues.empty() || (funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid)))
-                market.update(belts,rules,now);
+            const bool bagReady=funds[Bag].snap.Ready && funds[Bag].snap.Value.Grid.Valid;
+            if (pricing::needsMarket(showPrices,!account.uid.empty(),market.leagues.empty() || bagReady))
+                market.update(belts,rules,now,showPrices && bagReady);
         }
         if ((showPrices || !historySales.empty()) && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
     }
@@ -1778,7 +1782,7 @@ public:
                 std::ranges::sort(sorted,[](const auto& a,const auto& b){return a.time>b.time;});
                 std::map<std::string,std::vector<const history::Sale*>> byOwner;
                 for (const auto& sale:sorted) byOwner[sale.owner].push_back(&sale);
-                auto rows=sales::summarize(historySales);
+                auto rows=sales::summarize(historySales,historyPrices);
                 if (rows.empty()) ImGui::TextDisabled("Продаж ещё нет");
                 else {
                     int noBaseTotal=0;
@@ -1827,8 +1831,9 @@ public:
                                 const auto& sale=*list[i];
                                 const auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
                                 const std::string effect=sale.effect>=0?" · "+std::to_string(sale.effect)+"%":"";
-                                const bool priced=sale.base>0 && sales::isDivine(sale.currency);
-                                const std::string gain=priced?signedAmount(sale.amount-sale.base):"—";
+                                const auto base=resolveBase(sale);
+                                const bool priced=base>0 && sales::isDivine(sale.currency);
+                                const std::string gain=priced?signedAmount(sale.amount-base):"—";
                                 ImGui::TextDisabled("%s  %s %s  %s%s",when.c_str(),formatAmount(sale.amount).c_str(),
                                     sale.currency.c_str(),gain.c_str(),effect.c_str());
                                 if (sale.hasLegacy) drawChips(sale.legacy,cellWidth-24.0f);
@@ -1864,7 +1869,7 @@ public:
                     } else {
                         salesync::Account pending;
                         pending.key=fbKey;
-                        syncTask=std::async(std::launch::async,salesync::sync,pending,std::string(fbEmail),std::string(fbPassword),historySales,market.base?*market.base:0);
+                        syncTask=std::async(std::launch::async,salesync::sync,pending,std::string(fbEmail),std::string(fbPassword),historySales,salesync::Sample{});
                         syncStatus="Подключение к Firebase...";
                     }
                     SecureZeroMemory(fbPassword,sizeof(fbPassword));
@@ -1879,11 +1884,13 @@ public:
                 ImGui::SameLine();
                 if (ImGui::Button("Отключить")) {
                     try { salesync::saveAccount(dataFolder,{}); } catch (...) {}
+                    discardSync=syncTask.valid();
+                    priceQueue={};
                     account={};
                     syncStatus="Firebase отключён";
                 }
             }
-            if (!syncStatus.empty()) ImGui::TextDisabled("%s",syncStatus.c_str());
+            if (!syncStatus.empty()) ImGui::TextWrapped("%s",syncStatus.c_str());
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Система")) {
@@ -1898,4 +1905,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.8.1","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.8.2","Nik","Automated rerolls with budget controls.")
