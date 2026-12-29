@@ -49,7 +49,8 @@ struct Rule {
         for (int i=0;i<size;++i) if (ids[i]<0 || ids[i]>65535) return false;
         if (exact) {
             if (noDup) return false;
-            for (int i=1;i<size;++i) if (ids[i]==ids[i-1]) return false;
+            // строго возрастающий префикс: на отсортированности стоит поэлементное сравнение в matchesGroup
+            for (int i=1;i<size;++i) if (ids[i]<=ids[i-1]) return false;
             return true;
         }
         return size>=2;
@@ -254,6 +255,28 @@ static_assert([] {
 static_assert(source(Bag,0,1,0,0)==-1 && source(Stash,1,2,0,1)==Stash);
 static_assert(source(Both,1,1,1,0)==Stash && source(Both,1,0,1,0)==Bag && source(Both,0,1,1,0)==Stash);
 static_assert(source(Both,1,1,2,2)==-1);
+// (n) точное правило обязано быть отсортировано без повторов: на этом стоит matchesGroup
+static_assert([] {
+    Rules r;
+    return r.addRule({3,1,2},30,true);
+}(),"addRule принимает неканонический ввод и сортирует его");
+static_assert([] {
+    Rules r;
+    r.addRule({3,1,2},30,true);
+    return r.rules[0].ids[0]==1 && r.rules[0].ids[1]==2 && r.rules[0].ids[2]==3 && r.rules[0].valid();
+}(),"точное правило после addRule отсортировано и валидно");
+static_assert([] {
+    roller::Rule hand{{11,5,-1,-1},2,true,false};
+    return !hand.valid();
+}(),"перестановка вручную собранного точного правила — не валидно");
+static_assert([] {
+    roller::Rule dup{{1,1,2,-1},3,true,false};
+    return !dup.valid();
+}(),"повтор id в точном правиле — не валидно");
+static_assert([] {
+    Rules r;
+    return !r.addRule({11,5},30,true,true);
+}(),"noDup вместе с точным правилом отклоняется");
 // (m) фильтр по дублям: диапазон слотов, которые правило может перекрыть
 static_assert([] {
     Rules r;

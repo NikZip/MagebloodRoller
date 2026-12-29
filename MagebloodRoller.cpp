@@ -1,6 +1,7 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
 #include "Journal.h"
+#include "JournalFiles.h"
 #include "Roll.h"
 #include "SalesRules.h"
 #include "Trade.h"
@@ -186,7 +187,7 @@ bool parseCookiePair(const std::wstring& text,std::string& poe,std::string& cf) 
         }
         return value;
     };
-    poe=extract(L"poessid=");
+    poe=extract(L"poesessid=");   // POESESSID в нижнем регистр
     cf=extract(L"cf_clearance=");
     return !poe.empty()||!cf.empty();
 }
@@ -409,8 +410,9 @@ class Roller final : public PluginSDK::Plugin {
 
     std::string sessionEssid, sessionCf, sessionStatus;
     std::string omenWarn;
-    char essidInput[256]{};
-    char cfInput[1600]{};
+    // граница совпадает с session::validCookie: значение куки до 4096 печатных символов
+    char essidInput[4097]{};
+    char cfInput[4097]{};
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
     std::map<std::string,double> historyPrices;
@@ -566,23 +568,6 @@ class Roller final : public PluginSDK::Plugin {
     // Копия v1 делается до подмены журнала. Существующая копия годится только если она совпадает
     // с текущим журналом: чужая или обрезанная копия означала бы потерю единственного оригинала,
     // поэтому такой журнал не перезаписываем, а просим разобраться вручную.
-    bool sameFile(const std::filesystem::path& a,const std::filesystem::path& b) {
-        std::error_code ec;
-        const auto size=std::filesystem::file_size(a,ec);
-        if (ec || size!=std::filesystem::file_size(b,ec)) return false;
-        std::ifstream left(a,std::ios::binary),right(b,std::ios::binary);
-        if (!left || !right) return false;
-        const std::streamsize step=64*1024;
-        std::string blockLeft,blockRight;
-        while (true) {
-            blockLeft.assign(step, char()); blockRight.assign(step, char());
-            left.read(blockLeft.data(),step);
-            const auto readLeft=left.gcount();
-            right.read(blockRight.data(),step);
-            if (right.gcount()!=readLeft || std::string_view(blockLeft.data(),size_t(readLeft))!=std::string_view(blockRight.data(),size_t(readLeft))) return false;
-            if (readLeft<step) return true;
-        }
-    }
     bool backupJournalV1() {
         auto file=dataFolder/L"journal.tsv";
         auto backup=file;
@@ -592,7 +577,7 @@ class Roller final : public PluginSDK::Plugin {
             if (ec) { storageError="Не удалось проверить резервную копию журнала"; return false; }
             const auto size=std::filesystem::file_size(backup,ec);
             if (!ec && size>0) {
-                if (sameFile(file,backup)) return true;   // копия уже есть и она эта же
+                if (journal::sameFile(file,backup)) return true;   // копия уже есть и она эта же
                 storageError="Резервная копия журнала journal.tsv.v1.bak не совпадает с текущим журналом. Rules не сохранены — сверьте обе вручную";
                 return false;
             }
@@ -627,21 +612,22 @@ class Roller final : public PluginSDK::Plugin {
         journalMigrationPending=false;
         storageError.clear();
     }
-    bool loadJournal() {
+    bool loadJournal(std::string& detail) {
         auto file=dataFolder/L"journal.tsv";
         std::error_code ec;
         if (!std::filesystem::exists(file,ec)) {
-            if (ec) return false;
+            if (ec) { detail="Не удалось проверить journal.tsv"; return false; }
             rules=Rules{};
             journalMigrationPending=false;   // журнала нет — мигрировать нечего
             return true;
         }
-        std::ifstream in(file,std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
-        if (in.bad()) return false;
+        // читаем ровно размер файла: частичное чтение раньше проходило как «конец файла»,
+        // а потом неполные правила уходили на диск
+        std::string text;
+        if (!journal::readWholeFile(file,text,detail)) return false;
         std::string error;
         journal::LoadResult loaded;
-        if (!journal::parse(text,loaded,error)) return false;
+        if (!journal::parse(text,loaded,error)) { detail=error.empty()?"Журнал повреждён":error; return false; }
         rules=std::move(loaded.rules);
         journalMigrationPending=loaded.legacy;
         return true;
@@ -929,7 +915,8 @@ public:
         loadError="Не удалось перенести данные из config в %APPDATA%\\MagebloodReroller";
         if (!migrateLegacy(DirectoryPath()/L"config",dir)) return;
         loadError="Не удалось прочитать правила из journal.tsv";
-        if (!loadJournal()) return;
+        std::string loadDetail;
+        if (!loadJournal(loadDetail)) { if (!loadDetail.empty()) loadError=loadDetail; return; }
         loadError.clear();
         storageError.clear();
         // миграцию начинаем уже с чистыми ошибками, иначе сообщение о сбое записи затрётся

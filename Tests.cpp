@@ -1,10 +1,13 @@
 // Поведенческие тесты логики без UI. Сборка и запуск: tests.cmd
 // Пояса и пороги — из реальных сценариев редактирования правил «без дублей».
 #include "Journal.h"
+#include "JournalFiles.h"
 #include "Roll.h"
 #include "SalesRules.h"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -512,6 +515,39 @@ void testExcludedStillWins() {
     }
 }
 
+// Файловые хелперы миграции: частичное чтение и отказ не должны считаться успехом.
+void testJournalFiles() {
+    namespace fs=std::filesystem;
+    const fs::path dir=fs::path("tmp")/"jf";
+    std::error_code ec;
+    fs::remove_all(dir,ec);
+    fs::create_directories(dir,ec);
+    const auto write=[&](const fs::path& path,const std::string& text){
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        out.write(text.data(),std::streamsize(text.size()));
+    };
+    std::string text,error;
+    error.clear();
+    check(!journal::readWholeFile(dir/L"none.tsv",text,error),"отсутствующий файл — отказ с причиной");
+    check(!error.empty(),"причина отказа заполнена");
+    write(dir/L"a.tsv","excluded\t9,10,14\nrule\t5-11\t30\t0\t0\n");
+    write(dir/L"b.tsv","excluded\t9,10,14\nrule\t5-11\t30\t0\t0\n");
+    write(dir/L"c.tsv","excluded\t9,10,14\n");
+    check(journal::readWholeFile(dir/L"a.tsv",text,error),"обычный файл читается");
+    check(text=="excluded\t9,10,14\nrule\t5-11\t30\t0\t0\n","прочитано ровно то, что записано");
+    check(journal::sameFile(dir/L"a.tsv",dir/L"b.tsv"),"одинаковые файлы равны");
+    check(!journal::sameFile(dir/L"a.tsv",dir/L"c.tsv"),"разные файлы не равны");
+    check(!journal::sameFile(dir/L"a.tsv",dir/L"none.tsv"),"отсутствующий файл не равен существующему");
+    write(dir/L"empty.tsv","");
+    check(journal::readWholeFile(dir/L"empty.tsv",text,error),"пустой файл читается");
+    check(text.empty(),"пустой файл даёт пустую строку");
+    check(journal::sameFile(dir/L"empty.tsv",dir/L"empty.tsv"),"два пустых файла равны");
+    // файл, которого нельзя открыть как файл
+    fs::create_directories(dir/L"asdir.tsv",ec);
+    check(!journal::readWholeFile(dir/L"asdir.tsv",text,error),"каталог вместо файла — отказ");
+    fs::remove_all(dir,ec);
+}
+
 void testLower() {
     check(history::lower("Divine Orb")=="divine orb","латиница в нижний регистр");
     check(history::lower("БЕЗ ДУБЛЕЙ")=="без дублей","кириллица в нижний регистр");
@@ -536,6 +572,7 @@ int main() {
     testUnifiedRuleModel();
     testExcludedStillWins();
     testJournal();
+    testJournalFiles();
     testLower();
     std::printf("%d проверок, %d провалов\n",checks,failures);
     return failures==0?0:1;
