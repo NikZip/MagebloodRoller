@@ -8,9 +8,11 @@
 cmd //c build.cmd        # из корня проекта, EXIT=0 = успех
 ```
 
-MSVC (`tools/VC`), C++20, `/utf-8`, ImGui 1.93 из `sdk/POEFixer/imgui`. Артефакт — `MagebloodRoller.dll` в корне.
+MSVC (`tools/VC`), C++20, `/utf-8`, ImGui 1.93 из `sdk/POEFixer/imgui`. Артефакт — `MagebloodRoller.dll` в `dist/`.
 
-Поведенческие тесты логики (без UI) — `Tests.cpp`, запуск `tests.cmd` (компилирует `tmp\tests.exe` и гоняет; exit 0 = всё зелено, провалы печатаются построчно):
+Исходники: `src/core/` — доменная логика (пояс, правила, журнал, цвета), `src/net/` — сеть и Firebase (trade, история, сессия, синхронизация), `src/MagebloodRoller.cpp` — плагин и UI, `tests/` — поведенческие тесты, `docs/` — справочные материалы. Локальные include — от корня `src/`: `"core/Roll.h"`, `"net/Trade.h"`.
+
+Поведенческие тесты логики (без UI) — `tests/Tests.cpp`, запуск `tests.cmd` (компилирует `tmp\tests.exe` и гоняет; exit 0 = всё зелено, провалы печатаются построчно):
 
 ```
 cmd //c tests.cmd
@@ -26,16 +28,16 @@ cmd //c tests.cmd
 
 «Показывать цену» управляет оценкой отдельных поясов и верхними рыночными ценами. При подключённом Firebase базовая цена запрашивается в игре независимо от флажка и рюкзака. Нижняя подпись профита из истории от флажка не зависит. Поиск базы фильтрует `divine` на трейде. Пустая выдача не стирает предыдущий замер и повторяется через минуту с учётом лимитов; успешная — через 10 минут. Чтение и запись `sales_cache.json` поддерживают STA и MTA; неудачная запись повторяется при следующей успешной синхронизации.
 
-Версия шьётся в `MagebloodRoller.cpp`, строка `POEFIXER_PLUGIN_INFO(...,"X.Y.Z",...)`.
+Версия шьётся в `src/MagebloodRoller.cpp`, строка `POEFIXER_PLUGIN_INFO(...,"X.Y.Z",...)`.
 
 1. Убедиться, что работа в `main` и рабочее дерево чистое.
 2. Поднять версию в `POEFIXER_PLUGIN_INFO`, закоммитить **на английском** в конвенции репо: `Release 0.7.5: <что изменилось>`. Отдельный коммит «Bump version to …» тоже допустим.
-3. `cmd //c build.cmd`, убедиться что EXIT=0 и что версия попала в бинарник: `rtk grep -c "0\.7\.5" MagebloodRoller.dll`.
+3. `cmd //c build.cmd`, убедиться что EXIT=0 и что версия попала в бинарник: `rtk grep -c "0\.7\.5" dist\MagebloodRoller.dll`.
 4. Собрать архив — **только** через `tools/make-release-zip.ps1`:
 
    ```
    powershell -NoProfile -ExecutionPolicy Bypass -File tools/make-release-zip.ps1 \
-     -Dll "<абсолютный путь>\MagebloodRoller.dll" \
+     -Dll "<абсолютный путь>\dist\MagebloodRoller.dll" \
      -OutZip "<абсолютный путь>\tmp\MagebloodRoller.zip"
    ```
 
@@ -91,7 +93,7 @@ cmd //c tests.cmd
 
 ## Constants.h и roller.ini `[Consts]`
 
-Частоменяемые внешние константы (патчи GGG, сервисы) вынесены в `Constants.h`: `namespace kv` — именованные дефолты (побайтово равны прежним литералам), `struct Consts appConfig` — рантайм-зеркало. Загрузчик `loadConsts` (MagebloodRoller.cpp) читает секцию `[Consts]` того же `roller.ini` в `OnEnable` до запуска фоновых задач; число применённых переопределений пишется в `debug.log`. Плагин `[Consts]` **не пишет** — секция только для ручной правки; отсутствующий, пустой или некорректный ключ оставляет дефолт. Ключи ASCII, значения — UTF-8 (читаются через W-API).
+Частоменяемые внешние константы (патчи GGG, сервисы) вынесены в `Constants.h`: `namespace kv` — именованные дефолты (побайтово равны прежним литералам), `struct Consts appConfig` — рантайм-зеркало. Загрузчик `loadConsts` (src/MagebloodRoller.cpp) читает секцию `[Consts]` того же `roller.ini` в `OnEnable` до запуска фоновых задач; число применённых переопределений пишется в `debug.log`. Плагин `[Consts]` **не пишет** — секция только для ручной правки; отсутствующий, пустой или некорректный ключ оставляет дефолт. Ключи ASCII, значения — UTF-8 (читаются через W-API).
 
 | Ключи | Поля | Дефолт |
 |---|---|---|

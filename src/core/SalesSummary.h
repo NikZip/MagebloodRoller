@@ -1,6 +1,6 @@
 #pragma once
 // Сводка продаж по владельцам и профит от цены базы. Без winrt: работает с любым типом
-// с полями owner, currency, amount, base — это позволяет тестировать сводку в Tests.cpp.
+// с полями owner, currency, amount, base — это позволяет тестировать сводку в tests/Tests.cpp.
 #include <algorithm>
 #include <cctype>
 #include <map>

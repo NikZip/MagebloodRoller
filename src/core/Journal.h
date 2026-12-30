@@ -1,6 +1,6 @@
 #pragma once
 // Разбор и запись журнала правил. Чистые функции: файловый ввод-вывод остаётся в плагине.
-#include "Roll.h"
+#include "core/Roll.h"
 #include <charconv>
 #include <sstream>
 #include <string>

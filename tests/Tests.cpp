@@ -1,11 +1,11 @@
 // Поведенческие тесты логики без UI. Сборка и запуск: tests.cmd
 // Пояса и пороги — из реальных сценариев редактирования правил «без дублей».
-#include "Journal.h"
-#include "JournalFiles.h"
-#include "LegacyColors.h"
-#include "Roll.h"
-#include "SalesRules.h"
-#include "SalesSummary.h"
+#include "core/Journal.h"
+#include "core/JournalFiles.h"
+#include "core/LegacyColors.h"
+#include "core/Roll.h"
+#include "core/SalesRules.h"
+#include "core/SalesSummary.h"
 
 #include <cmath>
 #include <cstdio>
@@ -744,7 +744,7 @@ void testLower() {
 
 }  // namespace
 
-#include "SalesSync.h"
+#include "net/SalesSync.h"
 
 void testFirebase() {
     using namespace salesync;

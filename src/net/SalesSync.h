@@ -2,10 +2,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "Constants.h"
-#include "Trade.h"
-#include "TradeHistory.h"
-#include "Session.h"
+#include "core/Constants.h"
+#include "net/Trade.h"
+#include "net/TradeHistory.h"
+#include "net/Session.h"
 #include <cstdio>
 #include <map>
 #include <optional>

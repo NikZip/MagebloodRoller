@@ -1,6 +1,7 @@
 /sdk/
 /tools/
 /tmp/
+/dist/
 /docs/superpowers/
 /graphify-out/
 /tools.py

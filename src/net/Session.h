@@ -2,7 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "Constants.h"
+#include "core/Constants.h"
 #include <windows.h>
 #include <wincrypt.h>
 #include <algorithm>

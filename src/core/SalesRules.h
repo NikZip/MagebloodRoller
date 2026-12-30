@@ -1,7 +1,7 @@
 #pragma once
-#include "Constants.h"
-#include "Roll.h"
-#include "TradeHistory.h"
+#include "core/Constants.h"
+#include "core/Roll.h"
+#include "net/TradeHistory.h"
 #include <algorithm>
 #include <vector>
 

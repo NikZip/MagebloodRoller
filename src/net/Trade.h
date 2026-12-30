@@ -2,10 +2,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "Constants.h"
+#include "core/Constants.h"
 #include <windows.h>
-#include "PriceRules.h"
-#include "TradeBudget.h"
+#include "core/PriceRules.h"
+#include "net/TradeBudget.h"
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winhttp.h>
@@ -56,7 +56,7 @@ struct Reply {
     uint64_t elapsed=0;
 };
 }
-#include "TradeProxy.h"
+#include "net/TradeProxy.h"
 namespace pricing {
 struct Client {
     std::string proxy;

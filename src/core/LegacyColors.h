@@ -1,6 +1,6 @@
 #pragma once
 // Цвета имён Legacy для UI. Без ImGui: 0xRRGGBB, индекс — позиция в roller::knownLegacy.
-#include "Roll.h"
+#include "core/Roll.h"
 #include <array>
 
 namespace roller {

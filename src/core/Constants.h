@@ -2,13 +2,13 @@
 // Именованные значения, которые меняются от патчей игры и сервисов: трейд-статы, имена
 // предметов, маркеры модов, хосты, интервалы ретраев и лимиты. Дефолты в kv побайтово равны
 // литералам, которые раньше лежали в файлах назначения; рантайм-зеркало appConfig заполняется
-// из секции [Consts] roller.ini (loadConsts в MagebloodRoller.cpp) до запуска фоновых задач,
+// из секции [Consts] roller.ini (loadConsts в src/MagebloodRoller.cpp) до запуска фоновых задач,
 // дальше только чтение. Чистый заголовок: только std, никаких Win32/winrt.
 #ifndef POEFIXER_PLUGIN_VERSION
-#define POEFIXER_PLUGIN_VERSION "0.8.4"
+#define POEFIXER_PLUGIN_VERSION "0.8.5"
 #endif
 #ifndef POEFIXER_PLUGIN_VERSION_W
-#define POEFIXER_PLUGIN_VERSION_W L"0.8.4"   // держать в синхроне с POEFIXER_PLUGIN_VERSION
+#define POEFIXER_PLUGIN_VERSION_W L"0.8.5"   // держать в синхроне с POEFIXER_PLUGIN_VERSION
 #endif
 
 #include <array>
