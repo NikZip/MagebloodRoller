@@ -58,23 +58,31 @@ struct Reply {
 }
 #include "net/TradeProxy.h"
 namespace pricing {
+// Запрос к трейду: пустой essid — анонимно; с essid — с кукой аккаунта (GGG поднимает лимит сложности для авторизованных).
+inline std::wstring tradeHeaders(const std::string& essid) {
+    std::wstring out=L"Accept: application/json\r\nContent-Type: application/json\r\n";
+    if (!essid.empty()) out+=L"Cookie: POESESSID="+winrt::to_hstring(essid)+L"\r\n";
+    return out;
+}
 struct Client {
     std::string proxy;
+    std::string essid;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
     Handle session{WinHttpOpen(kv::kUserAgentW.data(),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
     Handle server{WinHttpConnect(session.get(),appConfig.tradeHost.c_str(),443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
-            auto json=Json::Parse(winrt::to_hstring(proxyRequest(reply,proxy,path,body)));
+            auto json=Json::Parse(winrt::to_hstring(proxyRequest(reply,proxy,path,body,essid)));
             if (json.HasKey(L"error")) throw std::runtime_error("Ошибка поиска на трейде");
             return json;
         }
         Handle req{WinHttpOpenRequest(server.get(),body.empty()?L"GET":L"POST",(appConfig.tradeApiPrefix+path).c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle};
         DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES;
+        auto headers=tradeHeaders(essid);
         if (!req || !WinHttpSetOption(req.get(),WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof(flags)) ||
             !WinHttpSetTimeouts(req.get(),appConfig.tradeTimeouts[0],appConfig.tradeTimeouts[1],appConfig.tradeTimeouts[2],appConfig.tradeTimeouts[3]) ||
-            !WinHttpSendRequest(req.get(),L"Accept: application/json\r\nContent-Type: application/json\r\n",-1,body.empty()?nullptr:body.data(),DWORD(body.size()),DWORD(body.size()),0) ||
+            !WinHttpSendRequest(req.get(),headers.c_str(),-1,body.empty()?nullptr:body.data(),DWORD(body.size()),DWORD(body.size()),0) ||
             !WinHttpReceiveResponse(req.get(),nullptr)) {
             auto err=GetLastError();
             reply.offline=err==ERROR_WINHTTP_TIMEOUT || err==ERROR_WINHTTP_CANNOT_CONNECT || err==ERROR_WINHTTP_NAME_NOT_RESOLVED || err==ERROR_WINHTTP_CONNECTION_ERROR;
@@ -129,13 +137,13 @@ inline const std::string& baselineBody() {
     static const std::string fallback{kv::kBaselineBody};
     return appConfig.baselineBody.empty()?fallback:appConfig.baselineBody;
 }
-inline Reply lookup(std::string league,Filter filter,std::string route,const std::string* body=nullptr) {
+inline Reply lookup(std::string league,Filter filter,std::string route,const std::string* body=nullptr,std::string essid={}) {
     Reply r;
     auto started=GetTickCount64();
     try {
         winrt::init_apartment();
         struct Exit { ~Exit(){winrt::clear_factory_cache();winrt::uninit_apartment();} } exit;
-        Client c{std::move(route),r};
+        Client c{std::move(route),std::move(essid),r};
         if (league.empty()) {
             for (auto v:c.request(L"data/leagues").GetNamedArray(L"result")) {
                 auto obj=v.GetObject();
@@ -185,6 +193,7 @@ struct Market {
     BudgetStore store;
     int mode=0;
     std::string addresses;
+    std::string essid;   // кука аккаунта для авторизованных запросов; пуста — анонимно
     Routes pool{""};
     struct Health { uint64_t elapsed=0,retryAt=0; bool checked=false,success=false; };
     std::vector<Health> health{Health{}};
@@ -340,7 +349,7 @@ struct Market {
         }
         dbgDispatch="dispatch id="+std::to_string(++requestId)+" route="+std::to_string(cursor)+
             " kind="+(pendingLeague.empty()?"leagues":pendingBase?"base":"belt")+" league="+pendingLeague+details;
-        try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pendingRoute,pendingBase?&baselineBody():nullptr);}
+        try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pendingRoute,pendingBase?&baselineBody():nullptr,essid);}
         catch (...) {error="Не удалось запустить поиск";next=now+appConfig.retryTradeStartMs;}
     }
 };

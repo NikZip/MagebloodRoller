@@ -52,7 +52,7 @@ inline void limits(Reply& reply,const wchar_t* a,const wchar_t* b) {
         a=wcschr(a,L','); b=wcschr(b,L','); if(a) ++a; if(b) ++b;
     }
 }
-inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std::wstring& path,const std::string& body) {
+inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std::wstring& path,const std::string& body,const std::string& essid={}) {
     wchar_t folder[MAX_PATH]{};
     auto count=GetSystemDirectoryW(folder,MAX_PATH);
     if (!count || count>=MAX_PATH) throw std::runtime_error("Не найдена системная папка Windows");
@@ -61,6 +61,7 @@ inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std:
         L" --max-time "+std::to_wstring(appConfig.curlMaxTime)+
         L" --noproxy \"\" --proxy "+std::wstring(proxy.begin(),proxy.end())+
         L" -A \""+std::wstring(kv::kUserAgentShortW)+L"\" -H \"Accept: application/json\" ";
+    if (!essid.empty()) cmd+=L"-H \"Cookie: POESESSID="+std::wstring(essid.begin(),essid.end())+L"\" ";
     if (!body.empty()) {
         cmd+=L"-H \"Content-Type: application/json\" --data-binary \"";
         for (auto c:body) {if (c=='"') cmd+=L'\\';cmd+=c;}

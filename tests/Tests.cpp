@@ -1062,9 +1062,18 @@ void testRouteSwitching() {
     }
 }
 
+void testTradeHeaders() {
+    auto anonymous=pricing::tradeHeaders("");
+    check(anonymous.find(L"Cookie:")==std::wstring::npos && anonymous.find(L"Accept: application/json")!=std::wstring::npos,
+        "anonymous trade request carries no cookie");
+    auto account=pricing::tradeHeaders("abc123XYZ");
+    check(account.find(L"Cookie: POESESSID=abc123XYZ\r\n")!=std::wstring::npos,
+        "account trade request carries POESESSID cookie");
+}
+
 int main() {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    try { testSalesCache(); testFirebase(); testSaveAccountRemove(); testRouteSwitching(); }
+    try { testSalesCache(); testFirebase(); testSaveAccountRemove(); testRouteSwitching(); testTradeHeaders(); }
     catch (const winrt::hresult_error& e) { std::printf("HRESULT %08x %s\n",unsigned(e.code()),winrt::to_string(e.message()).c_str()); return 1; }
     catch (const std::exception& e) { std::printf("%s\n",e.what()); return 1; }
     testGoldenDigest();

@@ -575,6 +575,7 @@ class Roller final : public PluginSDK::Plugin {
     pricing::Market market;
     char proxyText[512]{};
     int proxyMode=0;
+    bool tradeAuth=false;   // «Свой аккаунт»: запросы к трейду с кукой POESESSID из session.dp
     std::string priceLabel(const Belt& belt,uint64_t now,bool exact) const {
         if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) return "—";
         auto filter=pricing::filterFor(belt.values,belt.effect,exact);
@@ -1207,6 +1208,7 @@ public:
         market.select(winrt::to_string(league));
         if (!market.task.valid()) market.store.load(dir/L"trade-budget.dat");
         proxyMode=GetPrivateProfileIntW(L"Roller",L"ProxyMode",0,file.c_str());
+        tradeAuth=GetPrivateProfileIntW(L"Roller",L"TradeAuth",0,file.c_str())==1;
         wchar_t proxies[514]{};
         GetPrivateProfileStringW(L"Roller",L"TradeProxy",L"",proxies,514,file.c_str());
         auto text=winrt::to_string(proxies);
@@ -1220,6 +1222,7 @@ public:
         try {
             try { session::loadPair(dir,sessionEssid,sessionCf); } catch (...) { sessionEssid.clear(); sessionCf.clear(); }
             sessionStatus=sessionEssid.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
+            market.essid=tradeAuth?sessionEssid:std::string();
             wchar_t histLeague[256]{};
             auto leagueDefault=winrt::to_hstring(appConfig.defaultHistoryLeague);
             GetPrivateProfileStringW(L"Roller",L"HistoryLeague",leagueDefault.c_str(),histLeague,256,file.c_str());
@@ -1244,6 +1247,7 @@ public:
         auto file=folder/L"roller.ini";
         if (ec || !WritePrivateProfileStringW(L"Roller",L"StartKey",std::to_wstring(startKey).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"ProxyMode",std::to_wstring(market.mode).c_str(),file.c_str()) ||
+            !WritePrivateProfileStringW(L"Roller",L"TradeAuth",tradeAuth?L"1":L"0",file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"TradeProxy",winrt::to_hstring(market.addresses).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"TradeLeague",winrt::to_hstring(market.league).c_str(),file.c_str()) ||
             !WritePrivateProfileStringW(L"Roller",L"HistoryLeague",winrt::to_hstring(historyLeagueText).c_str(),file.c_str()) ||
@@ -1412,6 +1416,13 @@ public:
                     ImGui::EndCombo();
                 }
                 if (ImGui::TreeNode("Подключение к трейду")) {
+                    if (ImGui::Checkbox("Свой аккаунт",&tradeAuth)) {
+                        market.essid=tradeAuth?sessionEssid:std::string();
+                        SaveSettings();
+                    }
+                    ImGui::TextWrapped(tradeAuth
+                        ?(sessionEssid.empty()?"Куки сессии не заданы — запросы уйдут анонимно. Задайте POESESSID во вкладке «История» (та же кука, что обновляет историю продаж).":"Запросы к трейду идут с кукой аккаунта из «Истории» — GGG поднимает лимит сложности запросов.")
+                        :"Анонимный аккаунт: запросы к трейду без куки — лимит сложности запросов ниже.");
                     ImGui::Combo("Маршрут",&proxyMode,"Системный\0Только прокси\0Резерв при сбое\0По кругу (Round Robin)\0");
                     if (proxyMode) {
                         ImGui::InputText("Прокси",proxyText,sizeof(proxyText));
@@ -1984,6 +1995,7 @@ public:
                         session::savePair(dataFolder,essidInput,cfInput);
                         sessionEssid=essidInput;
                         sessionCf=cfInput;
+                        market.essid=tradeAuth?sessionEssid:std::string();
                         sessionStatus="Cookie-сессия сохранена";
                     } catch (...) { sessionStatus="Не удалось сохранить сессию (DPAPI)"; }
                 }
@@ -1998,6 +2010,7 @@ public:
                     session::remove(dataFolder);
                     sessionEssid.clear();
                     sessionCf.clear();
+                    market.essid.clear();
                     sessionStatus="Cookie-сессия отключена";
                 }
             }
