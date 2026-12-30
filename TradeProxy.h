@@ -1,4 +1,5 @@
 #pragma once
+#include "Constants.h"
 #include <charconv>
 #include <sstream>
 #include <stdexcept>
@@ -38,14 +39,15 @@ inline std::optional<Routes> routes(int mode,std::string_view text) {
 inline void checkStatus(Reply& r,unsigned code,unsigned retry) {
     if (code==200) return;
     if (code==429) r.rate=true;
-    r.delay=(std::max)({r.delay,code==429 && !retry?1800000u:code==429?60000u:30000u,(std::min)(retry,86400u)*1000u});
+    r.delay=(std::max)({r.delay,code==429 && !retry?appConfig.status429NoRetryMs:code==429?appConfig.status429Ms:appConfig.statusOtherMs,(std::min)(retry,86400u)*1000u});
     throw std::runtime_error("Трейд: HTTP "+std::to_string(code));
 }
 inline void limits(Reply& reply,const wchar_t* a,const wchar_t* b) {
     while (a && b) {
         unsigned cap,window,used;
         if (swscanf_s(a,L"%u:%u",&cap,&window)!=2 || swscanf_s(b,L"%u",&used)!=1) break;
-        unsigned reserveAt=unsigned(uint64_t(cap)*(window>=21600?3:2)/(window>=21600?4:3));
+        const auto& ratio=window>=21600?appConfig.reserveLong:appConfig.reserveShort;
+        unsigned reserveAt=unsigned(uint64_t(cap)*ratio.first/ratio.second);
         if (used>=(std::max)(1u,reserveAt)) reply.delay=(std::max)(reply.delay,1000u*((std::min)(window,86400u)+1));
         a=wcschr(a,L','); b=wcschr(b,L','); if(a) ++a; if(b) ++b;
     }
@@ -55,8 +57,10 @@ inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std:
     auto count=GetSystemDirectoryW(folder,MAX_PATH);
     if (!count || count>=MAX_PATH) throw std::runtime_error("Не найдена системная папка Windows");
     auto exe=std::wstring(folder)+L"\\curl.exe";
-    auto cmd=L"\""+exe+L"\" -q -s -i --suppress-connect-headers --connect-timeout 5 --max-time 12 --noproxy \"\" --proxy "+
-        std::wstring(proxy.begin(),proxy.end())+L" -A \"POE2FixerPlugin/0.7.4\" -H \"Accept: application/json\" ";
+    auto cmd=L"\""+exe+L"\" -q -s -i --suppress-connect-headers --connect-timeout "+std::to_wstring(appConfig.curlConnectTimeout)+
+        L" --max-time "+std::to_wstring(appConfig.curlMaxTime)+
+        L" --noproxy \"\" --proxy "+std::wstring(proxy.begin(),proxy.end())+
+        L" -A \""+std::wstring(kv::kUserAgentShortW)+L"\" -H \"Accept: application/json\" ";
     if (!body.empty()) {
         cmd+=L"-H \"Content-Type: application/json\" --data-binary \"";
         for (auto c:body) {if (c=='"') cmd+=L'\\';cmd+=c;}
@@ -88,10 +92,10 @@ inline std::string proxyRequest(Reply& reply,const std::string& proxy,const std:
     std::string data;
     DWORD n=0,rc=0;char buf[8192];
     while (ReadFile(rd,buf,sizeof(buf),&n,nullptr) && n) {
-        if (data.size()+n>4194304) throw std::runtime_error("Слишком большой ответ трейда");
+        if (data.size()+n>appConfig.maxTradeReply) throw std::runtime_error("Слишком большой ответ трейда");
         data.append(buf,n);
     }
-    if (WaitForSingleObject(process.get(),2000)!=WAIT_OBJECT_0 || !GetExitCodeProcess(process.get(),&rc)) throw std::runtime_error("Ошибка curl.exe");
+    if (WaitForSingleObject(process.get(),appConfig.curlWaitMs)!=WAIT_OBJECT_0 || !GetExitCodeProcess(process.get(),&rc)) throw std::runtime_error("Ошибка curl.exe");
     if (rc) {
         reply.offline=data.empty() && (rc==5 || rc==7 || rc==28);
         throw std::runtime_error("Прокси: ошибка curl "+std::to_string(rc));

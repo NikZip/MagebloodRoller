@@ -2,6 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "Constants.h"
 #include "SalesSummary.h"
 #include "Trade.h"
 #include "Roll.h"
@@ -100,56 +101,59 @@ inline std::wstring modText(winrt::Windows::Data::Json::IJsonValue mod) {
 
 inline int legacyId(std::string_view text) {
     auto name=lower(text);
-    if (name.starts_with("the ")) name=std::string_view(name).substr(4);
+    if (name.starts_with(appConfig.thePrefix)) name=std::string_view(name).substr(appConfig.thePrefix.size());
     for (auto entry:roller::knownLegacy)
         if (name==lower(entry.name)) return entry.id;
     return -1;
 }
 
 inline void collectLegacies(const Array& mods,std::vector<int>& found) {
+    const auto prefix=appConfig.modLegacyPrefix;
     for (const auto& mod:mods) {
         auto text=lower(winrt::to_string(stripTags(modText(mod))));
         size_t pos=0;
-        while ((pos=text.find("legacy of ",pos))!=std::string::npos) {
-            auto name=std::string_view(text).substr(pos+10);
+        while ((pos=text.find(prefix,pos))!=std::string::npos) {
+            auto name=std::string_view(text).substr(pos+prefix.size());
             while (!name.empty() && (name.back()==' ' || name.back()=='\r' || name.back()=='\n' || name.back()=='\t')) name.remove_suffix(1);
             auto id=legacyId(name);
             if (id>=0) found.push_back(id);
-            pos+=10;
+            pos+=prefix.size();
         }
     }
 }
 
 inline int parseEffect(const Array& mods) {
+    const auto marker=winrt::to_hstring(appConfig.modMarkerEffect);
     for (const auto& mod:mods) {
         auto text=stripTags(modText(mod));
-        constexpr std::wstring_view marker=L"All Mage's Legacies have ";
-        auto pos=std::wstring_view(text).find(marker);
+        auto pos=std::wstring_view(text).find(std::wstring_view(marker));
         if (pos==std::wstring_view::npos) continue;
         pos+=marker.size();
         auto value=readInt(text,pos,100);
-        if (value<0 || value<25 || value>50) continue;
+        if (value<0 || value<kv::kEffectMin || value>kv::kEffectMax) continue;
         if (pos<text.size() && text[pos]==L'%') return value;
     }
     return -1;
 }
 
 inline int parseCharms(const Array& implicits) {
+    const auto marker=winrt::to_hstring(appConfig.modHasPrefix);
+    const auto slot=winrt::to_hstring(appConfig.modMarkerCharmSlot);
     for (const auto& mod:implicits) {
         auto text=stripTags(modText(mod));
-        constexpr std::wstring_view marker=L"Has ";
-        if (!std::wstring_view(text).starts_with(marker)) continue;
+        if (!std::wstring_view(text).starts_with(std::wstring_view(marker))) continue;
         size_t pos=marker.size();
         auto value=readInt(text,pos,10);
         if (value<=0) continue;
-        if (std::wstring_view(text).substr(pos).starts_with(L" Charm Slot")) return value;
+        if (std::wstring_view(text).substr(pos).starts_with(std::wstring_view(slot))) return value;
     }
     return 0;
 }
 
 inline bool isMageblood(const Json& item) {
-    auto name=item.GetNamedString(L"name",L"");
-    return name==L"Mageblood" || name==L"Волшебная кровь";
+    auto name=winrt::to_string(item.GetNamedString(L"name",L""));
+    for (const auto& known:appConfig.magebloodNames) if (name==known) return true;
+    return false;
 }
 
 inline std::optional<Sale> parseSale(const Json& entry) {
@@ -162,7 +166,7 @@ inline std::optional<Sale> parseSale(const Json& entry) {
     if (!price || price.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) return std::nullopt;
     sale.amount=price.GetNamedNumber(L"amount",0);
     sale.currency=winrt::to_string(price.GetNamedString(L"currency",L""));
-    if (!(sale.amount>0 && sale.amount<=1e15 && std::isfinite(sale.amount)) || sale.currency.size()>64) return std::nullopt;
+    if (!(sale.amount>0 && sale.amount<=appConfig.maxAmount && std::isfinite(sale.amount)) || sale.currency.size()>64) return std::nullopt;
     auto item=entry.GetNamedObject(L"item",nullptr);
     if (!item || item.ValueType()!=winrt::Windows::Data::Json::JsonValueType::Object) return std::nullopt;
     if (!isMageblood(item)) return std::nullopt;
@@ -231,8 +235,8 @@ inline bool deserialize(const Json& json,Sale& sale) {
     auto legacy=json.GetNamedArray(L"legacy",Array());
     sale.legacy.fill(-1);
     if (sale.key.empty() || sale.time.empty() || legacy.Size()!=4 ||
-        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64 ||
-        sale.owner.size()>128 || !(sale.base>=0 && sale.base<=1e15)) return false;
+        !(sale.amount>0 && sale.amount<=appConfig.maxAmount) || sale.currency.size()>64 ||
+        sale.owner.size()>128 || !(sale.base>=0 && sale.base<=appConfig.maxAmount)) return false;
     for (unsigned i=0;i<4;++i) {
         double v=legacy.GetNumberAt(i);
         if (!(v>=-1 && v<=65535 && v==std::floor(v))) return false;
@@ -292,7 +296,7 @@ inline std::vector<Sale> loadCache(const std::filesystem::path& dir,std::string&
         return sales;
     }
     auto size=std::filesystem::file_size(target,ec);
-    if (ec || size==0 || size>16777216) { error="Повреждён sales_cache.json"; return sales; }
+    if (ec || size==0 || size>appConfig.maxCacheFile) { error="Повреждён sales_cache.json"; return sales; }
     std::ifstream in(target,std::ios::binary);
     std::string data(size,'\0');
     if (!in.read(data.data(),std::streamsize(size))) { error="Не читается sales_cache.json"; return sales; }
@@ -357,16 +361,16 @@ inline Result fetch(const std::string& essid,const std::string& cf,const std::st
             Apartment(){winrt::init_apartment();}
             ~Apartment(){winrt::clear_factory_cache();winrt::uninit_apartment();}
         } apartment;
-        Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.4 (+https://github.com/NikZip/MagebloodRoller)",
+        Handle sess(WinHttpOpen(kv::kUserAgentW.data(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
-        Handle server(WinHttpConnect(sess.get(),L"pathofexile2.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
-        auto path=L"/api/trade/history/poe2/"+pricing::encode(league);
+        Handle server(WinHttpConnect(sess.get(),appConfig.historyHost.c_str(),INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
+        auto path=appConfig.historyApiPrefix+pricing::encode(league);
         Handle req(WinHttpOpenRequest(server.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
         auto cookie=std::string("POESESSID=")+essid;
         if (!cf.empty()) cookie+="; cf_clearance="+cf;
         auto headers=winrt::to_hstring(L"Accept: application/json\r\nCookie: ")+winrt::to_hstring(cookie)+L"\r\n";
         if (!sess || !server || !req ||
-            !WinHttpSetTimeouts(req.get(),5000,8000,10000,15000) ||
+            !WinHttpSetTimeouts(req.get(),appConfig.historyTimeouts[0],appConfig.historyTimeouts[1],appConfig.historyTimeouts[2],appConfig.historyTimeouts[3]) ||
             !WinHttpSendRequest(req.get(),headers.c_str(),-1,nullptr,0,0,0) ||
             !WinHttpReceiveResponse(req.get(),nullptr))
             throw std::runtime_error("Трейд недоступен");
@@ -385,7 +389,7 @@ inline Result fetch(const std::string& essid,const std::string& cf,const std::st
         char buffer[16384];
         DWORD n=0;
         do {
-            if (!WinHttpReadData(req.get(),buffer,sizeof(buffer),&n) || data.size()+n>16777216)
+            if (!WinHttpReadData(req.get(),buffer,sizeof(buffer),&n) || data.size()+n>appConfig.maxHistoryReply)
                 throw std::runtime_error("Ошибка чтения истории трейда");
             data.append(buffer,n);
         } while (n);

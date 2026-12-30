@@ -2,6 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "Constants.h"
 #include <windows.h>
 #include <wincrypt.h>
 #include <algorithm>
@@ -32,7 +33,7 @@ inline std::string unprotect(const std::string& input) {
     return out;
 }
 inline bool validCookie(std::string_view s) {
-    return s.size()>=16 && s.size()<=4096 && std::ranges::none_of(s,[](unsigned char c){return c<32 || c>126;});
+    return s.size()>=appConfig.cookieMinLen && s.size()<=appConfig.cookieMaxLen && std::ranges::none_of(s,[](unsigned char c){return c<32 || c>126;});
 }
 inline std::filesystem::path file(const std::filesystem::path& dir) { return dir/L"session.dp"; }
 inline std::filesystem::path cfFile(const std::filesystem::path& dir) { return dir/L"cfclearance.dp"; }
@@ -57,7 +58,7 @@ inline std::string readProtected(const std::filesystem::path& target) {
         return {};
     }
     auto size=std::filesystem::file_size(target,ec);
-    if (ec || size==0 || size>65536) throw std::runtime_error("Повреждён "+target.filename().string());
+    if (ec || size==0 || size>appConfig.maxCredFile) throw std::runtime_error("Повреждён "+target.filename().string());
     std::ifstream in(target,std::ios::binary);
     std::string data(size,'\0');
     if (!in.read(data.data(),std::streamsize(size))) throw std::runtime_error("Не читается "+target.filename().string());

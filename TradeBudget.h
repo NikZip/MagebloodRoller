@@ -1,4 +1,5 @@
 #pragma once
+#include "Constants.h"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -6,23 +7,33 @@
 
 namespace pricing {
 struct Budget {
-    static constexpr std::pair<unsigned,unsigned> windows[]={{10,3},{60,10},{300,20},{21600,450}};
+    // Окна «секунды → максимум запросов» берутся из appConfig.budgetWindows (дефолт kv::kBudgetWindows).
     static uint64_t now(){return uint64_t(std::time(nullptr));}
     std::string key;
     std::vector<uint64_t> times;
     uint64_t pause=0;
+    static unsigned longestWindow() {
+        unsigned longest=0;
+        for (auto [seconds,cap]:appConfig.budgetWindows) if (seconds>longest) longest=seconds;
+        return longest;
+    }
+    static unsigned largestCap() {
+        unsigned cap=0;
+        for (auto [seconds,cap0]:appConfig.budgetWindows) if (cap0>cap) cap=cap0;
+        return cap;
+    }
     unsigned used(uint64_t t,unsigned seconds) const {
         return unsigned(std::ranges::count_if(times,[=](auto stamp){return stamp+seconds>t;}));
     }
     uint64_t until(uint64_t t) const {
         auto end=pause;
-        for (auto [seconds,cap]:windows) if (times.size()>=cap)
+        for (auto [seconds,cap]:appConfig.budgetWindows) if (times.size()>=cap)
             end=(std::max)(end,times[times.size()-cap]+seconds+1);
         return end>t?end:0;
     }
     void reserve() {
         auto t=now();
-        std::erase_if(times,[=](auto stamp){return stamp+21600<=t;});
+        std::erase_if(times,[=](auto stamp){return stamp+longestWindow()<=t;});
         times.push_back(t);
     }
 };
@@ -55,7 +66,7 @@ struct BudgetStore {
             uint64_t stamp;
             if (!(ss>>stamp)) return;
             b.pause=stamp<=t+86400?stamp:0;
-            while (b.times.size()<450 && ss>>stamp) if (stamp<=t && stamp+21600>t) b.times.push_back(stamp);
+            while (b.times.size()<Budget::largestCap() && ss>>stamp) if (stamp<=t && stamp+Budget::longestWindow()>t) b.times.push_back(stamp);
             std::ranges::sort(b.times);
         };
         if (line.find('\t')==std::string::npos) {
@@ -64,7 +75,7 @@ struct BudgetStore {
             std::istringstream first(line);
             if (!(first>>stamp)) return;
             b.pause=stamp<=t+86400?stamp:0;
-            while (b.times.size()<450 && in>>stamp) if (stamp<=t && stamp+21600>t) b.times.push_back(stamp);
+            while (b.times.size()<Budget::largestCap() && in>>stamp) if (stamp<=t && stamp+Budget::longestWindow()>t) b.times.push_back(stamp);
             std::ranges::sort(b.times);
             return;
         }

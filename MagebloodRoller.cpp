@@ -1,5 +1,6 @@
 #include "plugin_sdk/PluginSDK.h"
 #include "imgui/imgui.h"
+#include "Constants.h"
 #include "Journal.h"
 #include "JournalFiles.h"
 #include "LegacyColors.h"
@@ -17,7 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cwchar>
 #include <cwctype>
+#include <type_traits>
 #include <fstream>
 #include <iomanip>
 #include <optional>
@@ -55,9 +58,9 @@ Belt inspect(const Item& i, const PluginSDK::ItemMods& mods) {
     b.eligible=true;
     for (auto& m:mods.ExplicitMods) {
         b.raw+=m.Id+" / "+m.StatKey+" : "+std::to_string(m.Value0)+", "+std::to_string(m.Value1)+"\n";
-        if (m.StatKey=="local_unique_mages_legacy_effect_+%_per_duplicate_mages_legacy" &&
-            m.Value0>=25 && m.Value0<=50 && std::floor(m.Value0)==m.Value0) b.effect=int(m.Value0);
-        for (int n=0;n<4;n++) if (m.StatKey=="local_unique_mages_legacy_"+std::to_string(n+1)) {
+        if (m.StatKey==appConfig.effectStatKey &&
+            m.Value0>=kv::kEffectMin && m.Value0<=kv::kEffectMax && std::floor(m.Value0)==m.Value0) b.effect=int(m.Value0);
+        for (int n=0;n<4;n++) if (m.StatKey==appConfig.legacyStatKeyPrefix+std::to_string(n+1)) {
             if (b.values[n]!=-1 || !(m.Value0>=0 && m.Value0<=65535) || std::floor(m.Value0)!=m.Value0) {
                 b.values.fill(-1); return b;
             }
@@ -85,8 +88,10 @@ bool hasPosition(const PluginSDK::Inventory& inv,const Item& i) {
 }
 
 bool divine(const Item& i) {
-    return i.Address && i.StackCount>0 && (i.Path=="Metadata/Items/Currency/CurrencyModValues" ||
-           i.BaseTypeName=="Divine Orb" || i.BaseTypeName=="Божественная сфера");
+    if (!i.Address || !(i.StackCount>0)) return false;
+    if (i.Path==appConfig.divineItemPath) return true;
+    for (const auto& name:appConfig.divineNames) if (i.BaseTypeName==name) return true;
+    return false;
 }
 
 Wallet wallet(Snapshot snap) {
@@ -139,7 +144,7 @@ bool parseAmount(const std::string& text,double& out) {
     char* end=nullptr;
     errno=0;
     double parsed=std::strtod(text.c_str(),&end);
-    if (errno || end==text.c_str() || *end || !std::isfinite(parsed) || parsed<=0 || parsed>1e15) return false;
+    if (errno || end==text.c_str() || *end || !std::isfinite(parsed) || parsed<=0 || parsed>appConfig.maxAmount) return false;
     out=parsed;
     return true;
 }
@@ -217,6 +222,219 @@ bool readClipboardCookie(std::string& poe,std::string& cf) {
     return ok;
 }
 
+// Загрузка секции [Consts] roller.ini в appConfig. Отсутствующий, пустой или некорректный
+// ключ оставляет дефолт kv. Вызывается из OnEnable до запуска фоновых задач; дальше appConfig
+// только читается. Возвращает число применённых переопределений.
+int loadConsts(const std::filesystem::path& file) {
+    int applied=0;
+    auto wide=[&](const wchar_t* key){
+        wchar_t buf[4096]{};
+        GetPrivateProfileStringW(L"Consts",key,L"",buf,4096,file.c_str());
+        return std::wstring(buf);
+    };
+    auto trim=[](std::wstring s){
+        while (!s.empty() && (s.front()==L' ' || s.front()==L'\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back()==L' ' || s.back()==L'\t')) s.pop_back();
+        return s;
+    };
+    auto splitList=[&](const std::wstring& text){
+        std::vector<std::wstring> parts;
+        size_t start=0;
+        while (true) {
+            auto pos=text.find(L',',start);
+            parts.push_back(text.substr(start,pos-start));
+            if (pos==std::wstring::npos) break;
+            start=pos+1;
+        }
+        return parts;
+    };
+    auto setWide=[&](const wchar_t* key,std::wstring& field){
+        auto v=trim(wide(key));
+        if (!v.empty()) { field=v; ++applied; }
+    };
+    auto setStr=[&](const wchar_t* key,std::string& field){
+        auto v=trim(wide(key));
+        if (!v.empty()) { field=winrt::to_string(v); ++applied; }
+    };
+    auto setList=[&](const wchar_t* key,std::vector<std::string>& field){
+        std::vector<std::string> items;
+        for (auto& part:splitList(wide(key))) {
+            auto v=trim(part);
+            if (!v.empty()) items.push_back(winrt::to_string(v));
+        }
+        if (!items.empty()) { field=items; ++applied; }
+    };
+    auto setInt=[&](const wchar_t* key,auto& field,long lo,long hi){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        wchar_t* end=nullptr;
+        long n=wcstol(v.c_str(),&end,10);
+        if (end==v.c_str() || *end || n<lo || n>hi) return;
+        using F=std::decay_t<decltype(field)>;
+        if constexpr (std::is_signed_v<F>) { field=F(n); ++applied; }
+        else if (n>=0) { field=F(n); ++applied; }
+    };
+    auto setUInt=[&](const wchar_t* key,auto& field,uint64_t lo,uint64_t hi){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        wchar_t* end=nullptr;
+        unsigned long long n=wcstoull(v.c_str(),&end,10);
+        if (end!=v.c_str() && !*end && n>=lo && n<=hi) { field=std::decay_t<decltype(field)>(n); ++applied; }
+    };
+    auto setDouble=[&](const wchar_t* key,double& field){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        wchar_t* end=nullptr;
+        double n=wcstod(v.c_str(),&end);
+        if (end!=v.c_str() && !*end && std::isfinite(n) && n>0) { field=n; ++applied; }
+    };
+    auto setPair=[&](const wchar_t* key,std::pair<unsigned,unsigned>& field){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        unsigned a=0,b=0;
+        if (swscanf_s(v.c_str(),L"%u:%u",&a,&b)==2 && a && b) { field={a,b}; ++applied; }
+    };
+    auto setTimeouts=[&](const wchar_t* key,std::array<int,4>& field){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        std::array<int,4> parsed{};
+        int count=0;
+        for (auto& part:splitList(v)) {
+            if (count==4) return;
+            auto t=trim(part);
+            wchar_t* end=nullptr;
+            long n=wcstol(t.c_str(),&end,10);
+            if (end==t.c_str() || *end || n<1 || n>60000) return;
+            parsed[count++]=int(n);
+        }
+        if (count==4) { field=parsed; ++applied; }
+    };
+    auto setWindows=[&](const wchar_t* key){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        std::array<std::pair<unsigned,unsigned>,4> parsed{};
+        int count=0;
+        for (auto& part:splitList(v)) {
+            if (count==4) return;
+            auto t=trim(part);
+            unsigned a=0,b=0;
+            if (swscanf_s(t.c_str(),L"%u:%u",&a,&b)!=2 || !a || !b) return;
+            parsed[count++]=std::pair<unsigned,unsigned>{a,b};
+        }
+        if (count==4) { appConfig.budgetWindows=parsed; ++applied; }
+    };
+    auto setSpeed=[&](const wchar_t* key){
+        auto v=trim(wide(key));
+        if (v.empty()) return;
+        int parsed[3][3]={};
+        int count=0;
+        for (auto& part:splitList(v)) {
+            if (count==9) return;
+            auto t=trim(part);
+            wchar_t* end=nullptr;
+            long n=wcstol(t.c_str(),&end,10);
+            if (end==t.c_str() || *end || n<1 || n>1000) return;
+            parsed[count/3][count%3]=int(n);
+            ++count;
+        }
+        if (count==9) {
+            for (int a=0;a<3;++a) for (int b=0;b<3;++b) appConfig.speedTimings[a][b]=parsed[a][b];
+            ++applied;
+        }
+    };
+
+    // Трейдовое API
+    setWide(L"TradeHost",appConfig.tradeHost);
+    setWide(L"TradeApiPrefix",appConfig.tradeApiPrefix);
+    setStr(L"StatIdCharmSlots",appConfig.statIdCharmSlots);
+    setStr(L"StatIdEffect",appConfig.statIdEffect);
+    setStr(L"StatIdLegacyPrefix",appConfig.statIdLegacyPrefix);
+    setStr(L"TradeRealm",appConfig.tradeRealm);
+    setList(L"SkipLeagues",appConfig.skipLeagues);
+    setStr(L"BaselineBody",appConfig.baselineBody);
+    setInt(L"FetchLotLimit",appConfig.fetchLotLimit,1,100);
+    setTimeouts(L"TradeTimeouts",appConfig.tradeTimeouts);
+    setUInt(L"MaxTradeReply",appConfig.maxTradeReply,1048576,67108864);
+    setUInt(L"RetryTradeStartMs",appConfig.retryTradeStartMs,1000,3600000);
+    // Прокси-ветка через curl.exe
+    setInt(L"CurlConnectTimeout",appConfig.curlConnectTimeout,1,120);
+    setInt(L"CurlMaxTime",appConfig.curlMaxTime,1,300);
+    setInt(L"CurlWaitMs",appConfig.curlWaitMs,100,60000);
+    setUInt(L"Status429NoRetryMs",appConfig.status429NoRetryMs,1000,86400000);
+    setUInt(L"Status429Ms",appConfig.status429Ms,1000,86400000);
+    setUInt(L"StatusOtherMs",appConfig.statusOtherMs,1000,86400000);
+    setPair(L"ReserveShort",appConfig.reserveShort);
+    setPair(L"ReserveLong",appConfig.reserveLong);
+    // История продаж
+    setWide(L"HistoryHost",appConfig.historyHost);
+    setWide(L"HistoryApiPrefix",appConfig.historyApiPrefix);
+    setTimeouts(L"HistoryTimeouts",appConfig.historyTimeouts);
+    setUInt(L"MaxHistoryReply",appConfig.maxHistoryReply,1048576,67108864);
+    // Firebase
+    setWide(L"FirebaseHost",appConfig.firebaseHost);
+    setWide(L"FirebaseSalesPath",appConfig.firebaseSalesPath);
+    setWide(L"FirebasePricesPath",appConfig.firebasePricesPath);
+    setWide(L"FirebaseUsersPath",appConfig.firebaseUsersPath);
+    setWide(L"FirebaseAuthHost",appConfig.firebaseAuthHost);
+    setWide(L"FirebaseIdentityHost",appConfig.firebaseIdentityHost);
+    setTimeouts(L"FirebaseTimeouts",appConfig.firebaseTimeouts);
+    setUInt(L"MaxFirebaseReply",appConfig.maxFirebaseReply,1048576,67108864);
+    setInt(L"TokenMarginSec",appConfig.tokenMarginSec,1,3600);
+    setInt(L"TokenMinSec",appConfig.tokenMinSec,1,3600);
+    setDouble(L"TokenFallbackSec",appConfig.tokenFallbackSec);
+    // Интервалы ретраев и опроса
+    setUInt(L"RetrySuccessMs",appConfig.retrySuccessMs,1000,604800000);
+    setUInt(L"RetryErrorMs",appConfig.retryErrorMs,1000,604800000);
+    setUInt(L"RetryUnauthorizedMs",appConfig.retryUnauthorizedMs,1000,604800000);
+    setUInt(L"RetryStartFailedMs",appConfig.retryStartFailedMs,1000,604800000);
+    setUInt(L"BaseRefreshMs",appConfig.baseRefreshMs,10000,604800000);
+    setUInt(L"BaseFallbackMs",appConfig.baseFallbackMs,1000,604800000);
+    setUInt(L"QuoteTtlMs",appConfig.quoteTtlMs,10000,604800000);
+    setUInt(L"OfflinePauseMs",appConfig.offlinePauseMs,1000,3600000);
+    setUInt(L"DefaultDelayMs",appConfig.defaultDelayMs,100,3600000);
+    setUInt(L"PollPricesMs",appConfig.pollPricesMs,10,60000);
+    setUInt(L"PollIdleMs",appConfig.pollIdleMs,10,60000);
+    setUInt(L"PhaseDeadlineMs",appConfig.phaseDeadlineMs,1000,120000);
+    setUInt(L"ActionDeadlineMs",appConfig.actionDeadlineMs,500,60000);
+    setUInt(L"CountdownMs",appConfig.countdownMs,1000,60000);
+    setUInt(L"StartGraceMs",appConfig.startGraceMs,1000,60000);
+    setUInt(L"NoticeMs",appConfig.noticeMs,1000,60000);
+    setSpeed(L"SpeedTimings");
+    // Бюджет рейт-лимитов
+    setWindows(L"BudgetWindows");
+    // Лимиты размеров и sanity-границы
+    setUInt(L"MaxCredFile",appConfig.maxCredFile,4096,67108864);
+    setUInt(L"MaxCacheFile",appConfig.maxCacheFile,65536,268435456);
+    setDouble(L"MaxPrice",appConfig.maxPrice);
+    setDouble(L"MaxAmount",appConfig.maxAmount);
+    setUInt(L"CookieMinLen",appConfig.cookieMinLen,1,kv::kCookieMaxLen);
+    setUInt(L"CookieMaxLen",appConfig.cookieMaxLen,kv::kCookieMinLen,kv::kCookieMaxLen);
+    if (appConfig.cookieMaxLen<appConfig.cookieMinLen) appConfig.cookieMaxLen=appConfig.cookieMinLen;
+    // Детекция Omen
+    setInt(L"OmenMinSize",appConfig.omenMinSize,2,64);
+    setInt(L"OmenMaxSize",appConfig.omenMaxSize,64,4096);
+    setInt(L"OmenRescanRed",appConfig.omenRescanRed,1,255);
+    setInt(L"OmenRescanSleepMs",appConfig.omenRescanSleepMs,0,5000);
+    setInt(L"OmenArmedRed",appConfig.omenArmedRed,1,64);
+    // Имена предметов и маркеры модов
+    setList(L"DivineNames",appConfig.divineNames);
+    setStr(L"DivineItemPath",appConfig.divineItemPath);
+    setList(L"MagebloodNames",appConfig.magebloodNames);
+    setList(L"OmenNames",appConfig.omenNames);
+    setStr(L"EffectStatKey",appConfig.effectStatKey);
+    setStr(L"LegacyStatKeyPrefix",appConfig.legacyStatKeyPrefix);
+    setStr(L"ModMarkerEffect",appConfig.modMarkerEffect);
+    setStr(L"ModMarkerCharmSlot",appConfig.modMarkerCharmSlot);
+    setStr(L"ModHasPrefix",appConfig.modHasPrefix);
+    setStr(L"ModLegacyPrefix",appConfig.modLegacyPrefix);
+    setStr(L"ThePrefix",appConfig.thePrefix);
+    // UI
+    setInt(L"SalesPageSize",appConfig.salesPageSize,1,1000);
+    setInt(L"HistoryPageSize",appConfig.historyPageSize,1,1000);
+    setStr(L"DefaultHistoryLeague",appConfig.defaultHistoryLeague);
+    return applied;
+}
+
 bool center(HWND window,const Snapshot& snap,const Item& i,POINT& pt) {
     auto& grid=snap.Value.Grid;
     float x=i.ScreenX+i.ScreenW/2, y=i.ScreenY+i.ScreenH/2;
@@ -285,7 +503,7 @@ enum class OmenState { Armed, NotArmed, Unknown };
 OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
     trace="rect="+std::to_string(pos.x)+","+std::to_string(pos.y)+" "+std::to_string(w)+"x"+std::to_string(h);
     if (!window) { trace+=" fail=no-window"; return OmenState::Unknown; }
-    if (w<8 || h<8 || w>512 || h>512) { trace+=" fail=size"; return OmenState::Unknown; }
+    if (w<appConfig.omenMinSize || h<appConfig.omenMinSize || w>appConfig.omenMaxSize || h>appConfig.omenMaxSize) { trace+=" fail=size"; return OmenState::Unknown; }
     POINT origin{};
     if (!ClientToScreen(window,&origin)) { trace+=" fail=no-client-origin"; return OmenState::Unknown; }
     trace+=" origin="+std::to_string(origin.x)+","+std::to_string(origin.y);
@@ -324,8 +542,8 @@ OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
         trace+=" fail=dibits";
     } else {
         trace+=" red1="+std::to_string(red)+" black1="+std::to_string(black)+" total1="+std::to_string(total);
-        if (red<16) {
-            Sleep(250);
+        if (red<appConfig.omenRescanRed) {
+            Sleep(appConfig.omenRescanSleepMs);
             int r2=0,b2=0,t2=0;
             int rc2=scan(r2,b2,t2);
             if (rc2>0) {
@@ -339,7 +557,7 @@ OmenState omenArmed(HWND window,POINT pos,int w,int h,std::string& trace) {
     DeleteDC(mem);
     ReleaseDC(nullptr,screen);
     if (total==0 || black>total/2) return OmenState::Unknown;
-    return red>=4?OmenState::Armed:OmenState::NotArmed;
+    return red>=appConfig.omenArmedRed?OmenState::Armed:OmenState::NotArmed;
 }
 
 
@@ -421,17 +639,16 @@ class Roller final : public PluginSDK::Plugin {
     uintptr_t stack=0, storage=0;
     POINT origin{}, destination{};
     int speed=2;
-    struct Timing { int hover, select, poll; };
-    static constexpr Timing timing[]={{80,100,33},{40,50,24},{25,35,16}};
+    // Профили скорости {hover,select,poll} в мс — в appConfig.speedTimings (дефолт kv::kSpeedTimings).
     bool ownsShift=false;
     int stashId=-1;
     std::string stashHint;
 
     std::string sessionEssid, sessionCf, sessionStatus;
     std::string omenWarn;
-    // граница совпадает с session::validCookie: значение куки до 4096 печатных символов
-    char essidInput[4097]{};
-    char cfInput[4097]{};
+    // граница совпадает с session::validCookie: значение куки до kv::kCookieMaxLen печатных символов
+    char essidInput[kv::kCookieMaxLen+1]{};
+    char cfInput[kv::kCookieMaxLen+1]{};
     std::vector<history::Sale> historySales;
     std::set<std::string> historyKeys;
     std::map<std::string,double> historyPrices;
@@ -471,7 +688,7 @@ class Roller final : public PluginSDK::Plugin {
             if (discardSync) { discardSync=false; return; }
             if (!result.authenticated) {
                 syncStatus=result.unauthorized?"Firebase: нет доступа. Проверьте Web API key и учётную запись":result.error;
-                syncNext=now+(result.unauthorized?1800000:300000);
+                syncNext=now+(result.unauthorized?appConfig.retryUnauthorizedMs:appConfig.retryErrorMs);
                 dbgLog("firebase: "+result.error);
             } else {
                 account=std::move(result.account);
@@ -495,13 +712,13 @@ class Roller final : public PluginSDK::Plugin {
                 auto latest=historyPrices.upper_bound(salesync::isoNow());
                 if (latest!=historyPrices.begin()) syncStatus+=", база: "+formatAmount(std::prev(latest)->second)+" div";
                 if (!result.error.empty()) syncStatus+="\n"+result.error;
-                syncNext=now+(result.error.empty()?1200000:result.unauthorized?1800000:300000);
+                syncNext=now+(result.error.empty()?appConfig.retrySuccessMs:result.unauthorized?appConfig.retryUnauthorizedMs:appConfig.retryErrorMs);
                 dbgLog(syncStatus);
             }
         }
         if (syncTask.valid() || (!priceQueue.ready && now<syncNext) || account.uid.empty()) return;
         try { syncTask=std::async(std::launch::async,salesync::sync,account,std::string(),std::string(),historySales,priceQueue.take()); }
-        catch (...) { syncStatus="Не удалось запустить синхронизацию"; syncNext=now+60000; }
+        catch (...) { syncStatus="Не удалось запустить синхронизацию"; syncNext=now+appConfig.retryStartFailedMs; }
     }
     void dbgLog(const std::string& text) {
         if (dbg.is_open()) { dbg<<"history "<<text<<'\n'; dbg.flush(); }
@@ -522,15 +739,15 @@ class Roller final : public PluginSDK::Plugin {
             auto result=historyTask.get();
             if (result.unauthorized) {
                 historyStatus="Cookie отклонён (401): сессия истекла. Введите заново с pathofexile2.com (POESESSID и cf_clearance отдельно)";
-                historyNext=now+1800000;
+                historyNext=now+appConfig.retryUnauthorizedMs;
                 dbgLog("HTTP 401: сессия не принята");
             } else if (result.rate) {
                 historyStatus="Лимит трейда. Повтор позже";
-                historyNext=now+(result.retryAfter?result.retryAfter:900)*1000+60000;
+                historyNext=now+(result.retryAfter?result.retryAfter:900)*1000+appConfig.retryStartFailedMs;
                 dbgLog("HTTP 429: пауза "+std::to_string(result.retryAfter)+" с");
             } else if (!result.error.empty()) {
                 historyStatus=result.error;
-                historyNext=now+300000;
+                historyNext=now+appConfig.retryErrorMs;
                 dbgLog("ошибка: "+result.error);
             } else {
                 auto before=historySales.size();
@@ -538,7 +755,7 @@ class Roller final : public PluginSDK::Plugin {
                 history::merge(historySales,historyKeys,result.sales);
                 for (size_t i=before;i<historySales.size();++i) historySales[i].base=resolveBase(historySales[i]);
                 historyStatus="Обновлено: "+std::to_string(historySales.size())+" продаж, новых +"+std::to_string(historySales.size()-before);
-                historyNext=now+1200000;
+                historyNext=now+appConfig.retrySuccessMs;
                 if (auto failure=saveHistory(); !failure.empty()) historyStatus=failure;
                 dbgLog(historyStatus);
                 if (!account.uid.empty()) syncNext=0;
@@ -547,9 +764,9 @@ class Roller final : public PluginSDK::Plugin {
         if (historyTask.valid() || now<historyNext) return;
         if (sessionEssid.empty()) { historyStatus="Cookie-сессия не задана"; return; }
         auto league=historyLeague();
-        if (league.empty()) { historyStatus="Лига истории не выбрана"; historyNext=now+60000; return; }
+        if (league.empty()) { historyStatus="Лига истории не выбрана"; historyNext=now+appConfig.retryStartFailedMs; return; }
         try { historyTask=std::async(std::launch::async,history::fetch,sessionEssid,sessionCf,league); }
-        catch (...) { historyStatus="Не удалось запустить загрузку истории"; historyNext=now+60000; }
+        catch (...) { historyStatus="Не удалось запустить загрузку истории"; historyNext=now+appConfig.retryStartFailedMs; }
     }
 
     int groupSort=0,groupFilter=0;
@@ -563,11 +780,11 @@ class Roller final : public PluginSDK::Plugin {
     unsigned nowStamp() const { return unsigned(std::time(nullptr)); }
     bool threshold(int& value) {
         ImGui::SetNextItemWidth(100.0f);
-        std::string label=value==50?"Все %":"До "+std::to_string(value)+"%";
+        std::string label=value==kv::kEffectMax?"Все %":"До "+std::to_string(value)+"%";
         bool edited=false;
         if (ImGui::BeginCombo("##through",label.c_str())) {
-            for (int n=50;n>=25;--n) {
-                auto name=n==50?std::string("Все %"):"До "+std::to_string(n)+"%";
+            for (int n=kv::kEffectMax;n>=kv::kEffectMin;--n) {
+                auto name=n==kv::kEffectMax?std::string("Все %"):"До "+std::to_string(n)+"%";
                 if (ImGui::Selectable(name.c_str(),value==n) && value!=n) {value=n;edited=true;}
                 if (value==n) ImGui::SetItemDefaultFocus();
             }
@@ -580,13 +797,13 @@ class Roller final : public PluginSDK::Plugin {
     std::optional<roller::RuleKey> saleFilter;   // фильтр продаж по правилу-владельцу
     int saleTab=0;
     bool saleJump=false;
-    int shownConflicts=25, shownKeeps=25;
+    int shownConflicts=kv::kSalesPageSize, shownKeeps=kv::kSalesPageSize;
     std::vector<roller::RuleKey> ruleSel;
     bool hideCoveredGroups=true;
     int bulkThrough=50;
     std::string storageError;
     std::string loadError="Правила ещё не загружены";
-    bool journalMigrationPending=false;   // журнал в формате v1: нужна копия и перезапись в v2
+    bool journalMigrationPending=false;   // журнал в формате v1: нужна копия и перезапись в v3
     std::filesystem::path dataFolder;
     bool changedTab() const { return lockedTab>=0 && tab>=0 && lockedTab!=tab; }
     static std::filesystem::path dataDir() {
@@ -724,28 +941,30 @@ class Roller final : public PluginSDK::Plugin {
         queue=std::move(candidates);
         planned=completed+int(queue.size());
         area=bag.AreaChangeCounter; backpack=bag.Value.Address;
-        phase=Select; deadline=now+10000;
+        phase=Select; deadline=now+appConfig.phaseDeadlineMs;
     }
     void finishBelt(uint64_t now) {
         finished.push_back(queue.front());
         queue.erase(queue.begin());
         ++completed;
         if (queue.empty()) {
-            phase=Starting; reviewing=false; deadline=now+10000;
+            phase=Starting; reviewing=false; deadline=now+appConfig.phaseDeadlineMs;
             status="Финальная проверка поясов";
         }
     }
     void stop(std::string why) {
         if (phase==HoldShift || phase==AimBelt || phase==Apply || phase==Wait) why+=". Проверьте курсор";
         if (!releaseShift()) why+=". Нажмите и отпустите левый Shift";
-        noticeUntil=GetTickCount64()+6000; phase=Idle; status=why; queue.clear();
+        noticeUntil=GetTickCount64()+appConfig.noticeMs; phase=Idle; status=why; queue.clear();
     }
     bool omenGuard(HWND window) {
         auto bag=ctx()->Inventory.ReadSnapshot(1);
         std::vector<const PluginSDK::InventoryItem*> omens;
-        for (const auto& it:bag.Value.Items)
-            if (it.BaseTypeName=="Omen of the Blessed" || it.UniqueName=="Omen of the Blessed")
-                omens.push_back(&it);
+        for (const auto& it:bag.Value.Items) {
+            bool omen=false;
+            for (const auto& name:appConfig.omenNames) if (it.BaseTypeName==name || it.UniqueName==name) { omen=true; break; }
+            if (omen) omens.push_back(&it);
+        }
         if (omens.empty()) return true;
         for (const auto* omen:omens) {
             POINT pos; int w=0,h=0;
@@ -776,12 +995,12 @@ class Roller final : public PluginSDK::Plugin {
         omenWarn.clear();
         if (!omenGuard(ctx()->Game.GetGameWindow())) return stop("Omen of the Blessed armed — сними красную рамку ПКМ и нажми снова");
         phase=Countdown;
-        deadline=GetTickCount64()+(fromButton?5000:0);
+        deadline=GetTickCount64()+(fromButton?appConfig.countdownMs:0);
         status="Закройте меню и вернитесь в игру. F9 — отмена";
     }
     void start() {
         spent=completed=planned=0; finished.clear(); reviewing=false; backpack=0; next=0; lockedTab=stashId=-1; status="Ожидание свежего снимка";
-        phase=Starting; deadline=GetTickCount64()+4000; stamp=ctx()->Inventory.ReadSnapshot(1).ScanStamp;
+        phase=Starting; deadline=GetTickCount64()+appConfig.startGraceMs; stamp=ctx()->Inventory.ReadSnapshot(1).ScanStamp;
         ctx()->Inventory.Scan(-1);
     }
     void refresh() {
@@ -818,7 +1037,9 @@ class Roller final : public PluginSDK::Plugin {
         belts.clear();
         for (auto& i:funds[Bag].snap.Value.Items) {
             if (!queue.empty() && (i.SlotX!=queue.front().x || i.SlotY!=queue.front().y)) continue;
-            if (i.Address && (i.UniqueName=="Mageblood" || i.UniqueName=="Волшебная кровь"))
+            bool mageblood=false;
+            for (const auto& name:appConfig.magebloodNames) if (i.UniqueName==name) { mageblood=true; break; }
+            if (i.Address && mageblood)
                 belts.push_back(inspect(i,inv.ReadItemMods(i.Address)));
         }
         std::ranges::sort(belts,{},[](const Belt& b){return std::pair(b.target.y,b.target.x);});
@@ -859,10 +1080,10 @@ class Roller final : public PluginSDK::Plugin {
             if (!queue.empty() && limit>0 && spent>=limit) return stop("Лимит исчерпан");
             if (queue.empty() || !w.total) {
                 if (!releaseShift()) return stop("Не удалось отпустить Shift");
-                next=now+timing[speed].select;
+                next=now+appConfig.speedTimings[speed][1];
             }
             stamp=bag.ScanStamp;
-            deadline=now+10000;
+            deadline=now+appConfig.phaseDeadlineMs;
             return;
         }
         auto b=std::ranges::find(belts,queue.front(),&Belt::target);
@@ -945,9 +1166,9 @@ class Roller final : public PluginSDK::Plugin {
         }
         stamp=bag.ScanStamp; currencyStamp=funds[selected].snap.ScanStamp;
         auto sentAt=GetTickCount64();
-        const auto& t=timing[speed];
-        next=sentAt+(phase==Wait?t.poll:phase==HoldShift || phase==AimBelt?t.select:t.hover);
-        deadline=sentAt+(phase==Wait?10000:3500);
+        const auto& t=appConfig.speedTimings[speed];   // 0:hover, 1:select, 2:poll
+        next=sentAt+(phase==Wait?t[2]:phase==HoldShift || phase==AimBelt?t[1]:t[0]);
+        deadline=sentAt+(phase==Wait?appConfig.phaseDeadlineMs:appConfig.actionDeadlineMs);
     }
 public:
     ~Roller() override { releaseShift(); }
@@ -995,11 +1216,13 @@ public:
         dbg.close();
         dbg.open(dir/L"debug.log",std::ios::trunc);
         dbgLog("enable: старт");
+        dbgLog("consts: применено переопределений "+std::to_string(loadConsts(file)));
         try {
             try { session::loadPair(dir,sessionEssid,sessionCf); } catch (...) { sessionEssid.clear(); sessionCf.clear(); }
             sessionStatus=sessionEssid.empty()?"Cookie-сессия не задана":"Cookie-сессия сохранена";
             wchar_t histLeague[256]{};
-            GetPrivateProfileStringW(L"Roller",L"HistoryLeague",L"League",histLeague,256,file.c_str());
+            auto leagueDefault=winrt::to_hstring(appConfig.defaultHistoryLeague);
+            GetPrivateProfileStringW(L"Roller",L"HistoryLeague",leagueDefault.c_str(),histLeague,256,file.c_str());
             strncpy_s(historyLeagueText,winrt::to_string(histLeague).c_str(),_TRUNCATE);
             dbgLog("enable: league");
             std::string cacheError;
@@ -1078,7 +1301,7 @@ public:
         }
         if (!ctx()->Game.IsInGame()) return;
         if (now>=next) {
-            next=now+(phase==Idle?(showPrices?150:750):timing[speed].poll);
+            next=now+(phase==Idle?(showPrices?appConfig.pollPricesMs:appConfig.pollIdleMs):appConfig.speedTimings[speed][2]);
             refresh();
             if (dbg.is_open()) {
                 auto gates="gates phase="+std::to_string(phase)+" showPrices="+std::to_string(showPrices)+
@@ -1213,7 +1436,10 @@ public:
                         if (market.task.valid() && !market.changed && market.cursor==i) info="Запрос";
                         if (h.checked) info+=" · "+std::to_string(h.elapsed)+" мс";
                         if (const auto* b=market.store.find(route)) {
-                            info+=" · "+std::to_string(b->used(t,300))+"/20 за 5 мин, "+std::to_string(b->used(t,21600))+"/450 за 6 ч";
+                            const auto& w5=appConfig.budgetWindows[2];
+                            const auto& w6=appConfig.budgetWindows[3];
+                            info+=" · "+std::to_string(b->used(t,w5.first))+"/"+std::to_string(w5.second)+" за "+std::to_string(w5.first/60)+" мин, "+
+                                std::to_string(b->used(t,w6.first))+"/"+std::to_string(w6.second)+" за "+std::to_string(w6.first/3600)+" ч";
                             auto end=b->until(t);
                             if (end>t) info+=" · пауза "+std::to_string((end-t)/60)+":"+std::to_string((end-t)%60);
                         }
@@ -1618,7 +1844,7 @@ public:
                         else ImGui::TextUnformatted("Зароллит: в составе есть всегда исключаемый Legacy");
                         ImGui::PopStyleColor();
                         if (ruleIdx>=0) {
-                            if (sale->effect>25) {
+                            if (sale->effect>kv::kEffectMin) {
                                 if (ImGui::SmallButton(("Роллить только до "+std::to_string(sale->effect-1)+"%##fix").c_str())) {
                                     if (sales::lowerRulesForSale(rules,*sale)) { saveJournal(); recomputeVerdicts(); }
                                 }
@@ -1641,7 +1867,7 @@ public:
                 }
                 if (showN<int(idx.size())) {
                     if (ImGui::SmallButton(("Показать ещё (осталось "+std::to_string(int(idx.size())-showN)+")##more").c_str())) {
-                        if (saleTab==0) shownConflicts+=25; else shownKeeps+=25;
+                        if (saleTab==0) shownConflicts+=appConfig.salesPageSize; else shownKeeps+=appConfig.salesPageSize;
                     }
                 }
                 if (idx.empty()) {
@@ -1681,7 +1907,7 @@ public:
                     if (belt.eligible && result!=roller::Unknown) {
                         ImGui::PushStyleColor(ImGuiCol_Text,result==Roll?red:green);
                         ImGui::TextWrapped("%s",describeLegacy(belt.values).c_str());
-                        if (belt.effect>=25) ImGui::Text("%d%%",belt.effect);
+                        if (belt.effect>=kv::kEffectMin) ImGui::Text("%d%%",belt.effect);
                         ImGui::PopStyleColor();
                     } else ImGui::TextDisabled("%s",!belt.readable?"Чтение":!belt.eligible?"Пропуск":"Нет данных");
                     ImGui::TableSetColumnIndex(2);
@@ -1696,7 +1922,7 @@ public:
                             return group && rules.matchesGroup(*group,rule); });
                         if (it!=rules.rules.end()) {
                             if (threshold(it->through)) { it->changed=nowStamp(); saveJournal(); }
-                        } else if (belt.effect>=25 && belt.effect<=50) {
+                        } else if (belt.effect>=kv::kEffectMin && belt.effect<=kv::kEffectMax) {
                             std::vector<int> ids(group->ids.begin(),group->ids.begin()+4-group->duplicates);
                             if (ImGui::Button("Исключать") && rules.addRule(ids,belt.effect,true)) { rules.rules.back().changed=nowStamp(); saveJournal(); }
                             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Роллить эту группу до %d%% включительно. Порог можно изменить.",belt.effect);
@@ -1834,7 +2060,7 @@ public:
                             ImGui::PushID(int(r+size_t(c)));
                             ImGui::BeginChild("##user",ImVec2(cellWidth,210.0f),true);
                             const auto& list=byOwner[row.owner];
-                            const size_t limit=(std::min)(list.size(),size_t(20)*size_t(histShown[row.owner]+1));
+                            const size_t limit=(std::min)(list.size(),size_t(appConfig.historyPageSize)*size_t(histShown[row.owner]+1));
                             for (size_t i=0;i<limit;++i) {
                                 const auto& sale=*list[i];
                                 const auto when=sale.time.size()>=10?sale.time.substr(0,10):sale.time;
@@ -1913,4 +2139,4 @@ public:
 }
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new Roller; }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) { delete p; }
-POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller","0.8.3","Nik","Automated rerolls with budget controls.")
+POEFIXER_PLUGIN_INFO("MagebloodRoller","Mageblood Reroller",POEFIXER_PLUGIN_VERSION,"Nik","Automated rerolls with budget controls.")

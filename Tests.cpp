@@ -752,9 +752,9 @@ void testFirebase() {
     std::string prices="\"\"",written;
     bool deny=false;
     auto send=[&](const wchar_t*,std::wstring_view method,const std::wstring& path,const std::string& data,const wchar_t*) -> Response {
-        if (path.starts_with(usersPath+L".json?")) return {200,R"({"a":{"nick":"Sing"},"b":{"nick":"NikZip"}})"};
-        if (path.starts_with(groupPath+L".json?")) return {200,"null"};
-        if (path.starts_with(pricesPath+L".json?")) {
+        if (path.starts_with(appConfig.firebaseUsersPath+L".json?")) return {200,R"({"a":{"nick":"Sing"},"b":{"nick":"NikZip"}})"};
+        if (path.starts_with(appConfig.firebaseSalesPath+L".json?")) return {200,"null"};
+        if (path.starts_with(appConfig.firebasePricesPath+L".json?")) {
             if (method==L"GET") return {200,prices};
             if (deny) throw HttpError(403,"HTTP 403");
             written=data;

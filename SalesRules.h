@@ -1,4 +1,5 @@
 #pragma once
+#include "Constants.h"
 #include "Roll.h"
 #include "TradeHistory.h"
 #include <algorithm>
@@ -20,7 +21,7 @@ struct SaleVerdict {
 
 constexpr SaleVerdict saleVerdict(const roller::Rules& rules, const history::Sale& sale) {
     const auto group=roller::groupOf(sale.legacy);
-    if (!sale.hasLegacy || !group || sale.effect<25 || sale.effect>50) return {};
+    if (!sale.hasLegacy || !group || sale.effect<kv::kEffectMin || sale.effect>kv::kEffectMax) return {};
     for (int id:sale.legacy)
         if (rules.isExcluded(id)) return {SaleState::Conflict,true,-1,-1,0};
     int gThrough=0,gRule=-1;
@@ -93,7 +94,7 @@ constexpr bool ruleCovered(const roller::Rules& rules, const roller::Rule& targe
 constexpr int lowerRulesForSale(roller::Rules& rules, const history::Sale& sale) {
     const auto v=saleVerdict(rules,sale);
     if (!v.valid || (v.state==SaleState::Conflict && v.rule==-1 && v.groupRule==-1)) return 0;
-    if (sale.effect<=25) return 0;
+    if (sale.effect<=kv::kEffectMin) return 0;
     const int newThrough=(std::min)(49,sale.effect-1);
     const auto group=roller::groupOf(sale.legacy);   // валидность гарантирована saleVerdict
     int changed=0;

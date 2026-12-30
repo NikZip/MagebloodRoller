@@ -1,4 +1,5 @@
 #pragma once
+#include "Constants.h"
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -43,7 +44,7 @@ struct Rule {
     int size=0;
     bool exact=false;
     bool noDup=false;   // осмысленно только при exact=false
-    int through=50;
+    int through=kv::kEffectMax;
     unsigned changed=0;   // unix-секунды последней явной правки, 0 = неизвестно; в RuleKey не входит
     constexpr bool valid() const {
         if (size<1 || size>4) return false;
@@ -171,12 +172,12 @@ struct Rules {
         for (const auto& rule:rules)
             if (rule.exact?matchesGroup(*group,rule):matchesSale(values,*group,rule)) through=(std::max)(through,rule.through);
         if (!through) return Keep;
-        if (through==50) return Roll;
-        if (effect<25 || effect>50) return Unknown;
+        if (through==kv::kEffectMax) return Roll;
+        if (effect<kv::kEffectMin || effect>kv::kEffectMax) return Unknown;
         return effect<=through?Roll:Keep;
     }
-    constexpr bool addRule(const std::vector<int>& input,int through=50,bool exact=false,bool noDup=false) {
-        if (through<25 || through>50) return false;
+    constexpr bool addRule(const std::vector<int>& input,int through=kv::kEffectMax,bool exact=false,bool noDup=false) {
+        if (through<kv::kEffectMin || through>kv::kEffectMax) return false;
         if (input.empty() || input.size()>4) return false;
         for (int id:input) if (id<0 || id>65535) return false;
         // сортировка вставками: std::sort на vector MSVC не считает в constexpr-контексте

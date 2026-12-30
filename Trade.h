@@ -2,6 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "Constants.h"
 #include <windows.h>
 #include "PriceRules.h"
 #include "TradeBudget.h"
@@ -21,13 +22,13 @@ namespace pricing {
 using Json=winrt::Windows::Data::Json::JsonObject;
 using Array=winrt::Windows::Data::Json::JsonArray;
 inline std::string tradeBody(const Filter& f) {
-    std::string required=R"({"id":"implicit.stat_1416292992","value":{"min":)"+std::to_string(f.charmMin)+"}}";
-    if (f.effectMin) required+=R"(,{"id":"explicit.stat_3874491706","value":{"min":)"+std::to_string(f.effectMin)+(f.exact?",\"max\":"+std::to_string(f.effectMin):"")+"}}";
+    std::string required=R"({"id":")"+appConfig.statIdCharmSlots+R"(","value":{"min":)"+std::to_string(f.charmMin)+"}}";
+    if (f.effectMin) required+=R"(,{"id":")"+appConfig.statIdEffect+R"(","value":{"min":)"+std::to_string(f.effectMin)+(f.exact?",\"max\":"+std::to_string(f.effectMin):"")+"}}";
     std::string count;
     int d=f.group.duplicates;
     for (int id:f.group.ids) {
         if (id<0) break;
-        auto base=R"({"id":"explicit.stat_264262054|)"+std::to_string(id)+R"(","value":{)";
+        auto base=R"({"id":")"+appConfig.statIdLegacyPrefix+std::to_string(id)+R"(","value":{)";
         required+=","+base+(d==3?"\"min\":4":"")+"}}";
         if (d==1 || d==2) {
             if (!count.empty()) count+=",";
@@ -50,7 +51,7 @@ struct Reply {
     std::vector<std::string> leagues;
     std::optional<double> amount;
     std::string error,details;
-    unsigned delay=4000,found=0;
+    unsigned delay=kv::kDefaultDelayMs,found=0;
     bool offline=false,rate=false;
     uint64_t elapsed=0;
 };
@@ -61,18 +62,18 @@ struct Client {
     std::string proxy;
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
     Reply& reply;
-    Handle session{WinHttpOpen(L"POE2FixerPlugin/0.7.4 (+https://github.com/NikZip/MagebloodRoller)",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
-    Handle server{WinHttpConnect(session.get(),L"www.pathofexile.com",443,0),WinHttpCloseHandle};
+    Handle session{WinHttpOpen(kv::kUserAgentW.data(),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle};
+    Handle server{WinHttpConnect(session.get(),appConfig.tradeHost.c_str(),443,0),WinHttpCloseHandle};
     Json request(std::wstring path,std::string body={}) {
         if (!proxy.empty()) {
             auto json=Json::Parse(winrt::to_hstring(proxyRequest(reply,proxy,path,body)));
             if (json.HasKey(L"error")) throw std::runtime_error("Ошибка поиска на трейде");
             return json;
         }
-        Handle req{WinHttpOpenRequest(server.get(),body.empty()?L"GET":L"POST",(L"/api/trade2/"+path).c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle};
+        Handle req{WinHttpOpenRequest(server.get(),body.empty()?L"GET":L"POST",(appConfig.tradeApiPrefix+path).c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle};
         DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES;
         if (!req || !WinHttpSetOption(req.get(),WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof(flags)) ||
-            !WinHttpSetTimeouts(req.get(),3000,3500,3500,5000) ||
+            !WinHttpSetTimeouts(req.get(),appConfig.tradeTimeouts[0],appConfig.tradeTimeouts[1],appConfig.tradeTimeouts[2],appConfig.tradeTimeouts[3]) ||
             !WinHttpSendRequest(req.get(),L"Accept: application/json\r\nContent-Type: application/json\r\n",-1,body.empty()?nullptr:body.data(),DWORD(body.size()),DWORD(body.size()),0) ||
             !WinHttpReceiveResponse(req.get(),nullptr)) {
             auto err=GetLastError();
@@ -97,7 +98,7 @@ struct Client {
         std::string data;
         char buffer[8192];DWORD n;
         do {
-            if (!WinHttpReadData(req.get(),buffer,sizeof(buffer),&n) || data.size()+n>4194304) throw std::runtime_error("Ошибка чтения трейда");
+            if (!WinHttpReadData(req.get(),buffer,sizeof(buffer),&n) || data.size()+n>appConfig.maxTradeReply) throw std::runtime_error("Ошибка чтения трейда");
             data.append(buffer,n);
         } while (n);
         auto json=Json::Parse(winrt::to_hstring(data));
@@ -125,8 +126,8 @@ inline std::optional<double> cheapest(const Array& rows,std::string* details=nul
     return best;
 }
 inline const std::string& baselineBody() {
-    static const std::string body=R"({"query":{"status":{"option":"securable"},"name":"Mageblood","type":"Utility Belt","stats":[{"type":"and","filters":[]}],"filters":{"trade_filters":{"filters":{"price":{"option":"divine"},"collapse":{"option":"true"},"indexed":{"option":"1day"}},"disabled":false},"type_filters":{"filters":{"category":{"option":"accessory.belt"},"rarity":{"option":"unique"}}},"misc_filters":{"filters":{"mutated":{"option":"false"},"corrupted":{"option":"false"},"mirrored":{"option":"false"},"sanctified":{"option":"false"},"twice_corrupted":{"option":"false"}},"disabled":false}}},"sort":{"price":"asc"}})";
-    return body;
+    static const std::string fallback{kv::kBaselineBody};
+    return appConfig.baselineBody.empty()?fallback:appConfig.baselineBody;
 }
 inline Reply lookup(std::string league,Filter filter,std::string route,const std::string* body=nullptr) {
     Reply r;
@@ -138,7 +139,7 @@ inline Reply lookup(std::string league,Filter filter,std::string route,const std
         if (league.empty()) {
             for (auto v:c.request(L"data/leagues").GetNamedArray(L"result")) {
                 auto obj=v.GetObject();
-                if (obj.GetNamedString(L"realm",L"poe2")==L"poe2") r.leagues.push_back(winrt::to_string(obj.GetNamedString(L"id")));
+                if (winrt::to_string(obj.GetNamedString(L"realm",L""))==appConfig.tradeRealm) r.leagues.push_back(winrt::to_string(obj.GetNamedString(L"id")));
             }
             if (r.leagues.empty()) throw std::runtime_error("Нет списка лиг");
             r.delay=0;
@@ -147,7 +148,7 @@ inline Reply lookup(std::string league,Filter filter,std::string route,const std
             auto ids=search.GetNamedArray(L"result");
             r.found=ids.Size();
             std::wstring list;
-            for (unsigned i=0;i<ids.Size() && i<10;++i) {
+            for (unsigned i=0;i<ids.Size() && i<unsigned(appConfig.fetchLotLimit);++i) {
                 if (i) list+=L',';
                 list+=encode(winrt::to_string(ids.GetStringAt(i)));
             }
@@ -159,7 +160,7 @@ inline Reply lookup(std::string league,Filter filter,std::string route,const std
         }
     } catch (const std::runtime_error& e) { r.error=e.what(); }
       catch (...) { r.error="Не удалось прочитать ответ трейда"; }
-    if (!r.error.empty()) r.delay=(std::max)(30000u,r.delay);
+    if (!r.error.empty()) r.delay=unsigned((std::max)(uint64_t(r.delay),uint64_t(appConfig.statusOtherMs)));
     r.elapsed=GetTickCount64()-started;
     return r;
 }
@@ -223,7 +224,7 @@ struct Market {
     void finish(uint64_t now) {
         if (!task.valid() || task.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
         auto r=task.get();
-        const bool noBase=pendingBase && r.error.empty() && (!r.amount || !(*r.amount>0 && *r.amount<1000000));
+        const bool noBase=pendingBase && r.error.empty() && (!r.amount || !(*r.amount>0 && *r.amount<appConfig.maxPrice));
         if (noBase) r.error="Нет подходящей цены базы в Divine Orb";
         dbgReply="reply id="+std::to_string(requestId)+" error='"+r.error+"' delay="+std::to_string(r.delay)+
             " offline="+std::to_string(r.offline)+" rate="+std::to_string(r.rate)+" ids="+std::to_string(r.found)+
@@ -234,22 +235,22 @@ struct Market {
             store.save();
         }
         if (!changed && !pool.empty()) {
-            health[cursor]={r.elapsed,r.offline?now+30000:0,true,r.error.empty()};
+            health[cursor]={r.elapsed,r.offline?now+appConfig.offlinePauseMs:0,true,r.error.empty()};
             if (r.rate) health[cursor].retryAt=(std::max)(health[cursor].retryAt,now+r.delay+1000);
-            if (r.offline && r.delay==30000 && pick(now)<pool.size()) r.delay=4000;
+            if (r.offline && r.delay==appConfig.statusOtherMs && pick(now)<pool.size()) r.delay=int(appConfig.defaultDelayMs);
             if (r.offline || r.rate || (r.error.empty() && mode==3 && !pendingLeague.empty()))
                 cursor=(cursor+1)%pool.size();
         }
         changed=false;
-        next=now+(r.offline||r.rate?4000:r.delay);error=r.error;
+        next=now+(r.offline||r.rate?appConfig.defaultDelayMs:r.delay);error=r.error;
         if (pendingBase) {
             if (pendingLeague==league) {
                 if (error.empty()) {
                     base=r.amount;
-                    freshBase=base && *base>0 && *base<1000000;
+                    freshBase=base && *base>0 && *base<appConfig.maxPrice;
                 }
                 baseError=error;
-                baseNext=now+(error.empty()?600000u:noBase?(std::max)(60000u,r.delay):r.delay);
+                baseNext=now+(error.empty()?appConfig.baseRefreshMs:noBase?(std::max)(uint64_t(appConfig.baseFallbackMs),uint64_t(r.delay)):r.delay);
             }
             return;
         }
@@ -257,10 +258,12 @@ struct Market {
         if (pendingLeague.empty()) {
             leagues=std::move(r.leagues);
             if (std::ranges::find(leagues,league)==leagues.end()) {
-                auto it=std::ranges::find_if(leagues,[](auto& l){return l!="Standard" && l!="Hardcore" && !l.starts_with("HC ");});
+                auto it=std::ranges::find_if(leagues,[&](const auto& l){
+                    for (const auto& skip:appConfig.skipLeagues) if (l==skip || l.starts_with(skip)) return true;
+                    return false;});
                 select(it==leagues.end()?leagues.front():*it);
             }
-        } else if (pendingLeague==league) cache.push_back({pending,r.amount,now+600000});
+        } else if (pendingLeague==league) cache.push_back({pending,r.amount,now+appConfig.quoteTtlMs});
     }
     void select(std::string value){league=std::move(value);cache.clear();error.clear();baseError.clear();base.reset();freshBase=false;baseNext=0;}
     const Quote* find(const Filter& f,uint64_t now) const {
@@ -335,7 +338,7 @@ struct Market {
         dbgDispatch="dispatch id="+std::to_string(++requestId)+" route="+std::to_string(cursor)+
             " kind="+(pendingLeague.empty()?"leagues":pendingBase?"base":"belt")+" league="+pendingLeague+details;
         try {task=std::async(std::launch::async,lookup,pendingLeague,pending,pendingRoute,pendingBase?&baselineBody():nullptr);}
-        catch (...) {error="Не удалось запустить поиск";next=now+30000;}
+        catch (...) {error="Не удалось запустить поиск";next=now+appConfig.retryTradeStartMs;}
     }
 };
 }

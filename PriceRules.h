@@ -1,4 +1,5 @@
 #pragma once
+#include "Constants.h"
 #include "Roll.h"
 #include <optional>
 #include <string_view>
@@ -15,9 +16,9 @@ struct Filter {
 };
 constexpr std::optional<Filter> filterFor(const roller::Legacy& values,int effect,bool exact=false) {
     auto group=roller::groupOf(values);
-    if (!group || ((exact || group->duplicates) && (effect<25 || effect>50))) return std::nullopt;
+    if (!group || ((exact || group->duplicates) && (effect<kv::kEffectMin || effect>kv::kEffectMax))) return std::nullopt;
     for (int id:values) if (roller::nameOf(id).empty()) return std::nullopt;
-    return Filter{*group,exact?effect:group->duplicates?effect-3:0,1,exact};
+    return Filter{*group,exact?effect:group->duplicates?effect-kv::kDupEffectOffset:0,1,exact};
 }
 struct Listing {
     roller::Legacy values;
@@ -32,7 +33,7 @@ constexpr std::optional<double> lowest(const Filter& filter,std::string_view lea
     for (const auto& item:listings) {
         if (!item.active || item.league!=league || item.currency!="divine" || item.charms<filter.charmMin ||
             !(item.amount>0 && item.amount<=(std::numeric_limits<double>::max)()) ||
-            (filter.effectMin && (item.effect<filter.effectMin || item.effect>(filter.exact?filter.effectMin:50))) ||
+            (filter.effectMin && (item.effect<filter.effectMin || item.effect>(filter.exact?filter.effectMin:kv::kEffectMax))) ||
             roller::groupOf(item.values)!=filter.group) continue;
         if (!result || item.amount<*result) result=item.amount;
     }

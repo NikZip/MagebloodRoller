@@ -118,7 +118,7 @@ inline bool parse(std::string_view text, LoadResult& out, std::string& error) {
         if (parts.empty()) continue;
         int through=50;
         if (v1 && (parts[0]=="group" || parts[0]=="combo") && (parts.size()==3 || (parts[0]=="combo" && parts.size()==4)) &&
-            (!parseInteger(parts[2],through) || through<25 || through>50)) { error="порог вне 25-50"; return false; }
+            (!parseInteger(parts[2],through) || through<kv::kEffectMin || through>kv::kEffectMax)) { error="порог вне 25-50"; return false; }
         if (parts[0]=="excluded") {
             std::vector<int> ids;
             if (haveExcluded || parts.size()!=2 || !parseIdList(parts[1],ids)) { error="строка excluded некорректна"; return false; }
@@ -146,7 +146,7 @@ inline bool parse(std::string_view text, LoadResult& out, std::string& error) {
             int exact=0,noDup=0;
             if (!parseInteger(parts[3],exact) || (exact!=0 && exact!=1)) { error="флаг точности некорректен"; return false; }
             if (!parseInteger(parts[4],noDup) || (noDup!=0 && noDup!=1)) { error="флаг дублей некорректен"; return false; }
-            if (!parseInteger(parts[2],through) || through<25 || through>50) { error="порог вне 25-50"; return false; }
+            if (!parseInteger(parts[2],through) || through<kv::kEffectMin || through>kv::kEffectMax) { error="порог вне 25-50"; return false; }
             unsigned stamp=0;
             if (parts.size()==6 && (!parseStamp(parts[5],stamp) || stamp>4294967295u)) { error="метка изменения некорректна"; return false; }
             std::sort(ids.begin(),ids.end());

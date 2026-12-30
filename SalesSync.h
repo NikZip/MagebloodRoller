@@ -2,6 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "Constants.h"
 #include "Trade.h"
 #include "TradeHistory.h"
 #include "Session.h"
@@ -14,10 +15,8 @@ namespace salesync {
 using Json=pricing::Json;
 using Array=pricing::Array;
 using Value=winrt::Windows::Data::Json::JsonValue;
-inline constexpr const wchar_t* host=L"magebloodselled-default-rtdb.europe-west1.firebasedatabase.app";
-inline const std::wstring groupPath=L"/groups/friends/sales";
-inline const std::wstring pricesPath=L"/groups/friends/prices";
-inline const std::wstring usersPath=L"/groups/friends/users";
+// Хост и пути узлов — в appConfig (FirebaseHost, FirebaseSalesPath, FirebasePricesPath,
+// FirebaseUsersPath); секция [Consts] roller.ini.
 
 inline std::string saleId(const std::string& key) {
     std::string out;
@@ -59,7 +58,7 @@ inline std::optional<history::Sale> deserialize(const Json& json) {
     auto legacy=json.GetNamedArray(L"legacy",Array());
     sale.legacy.fill(-1);
     if (sale.key.empty() || sale.time.empty() || sale.time.size()>40 || legacy.Size()!=4 ||
-        !(sale.amount>0 && sale.amount<=1e15) || sale.currency.size()>64 ||
+        !(sale.amount>0 && sale.amount<=appConfig.maxAmount) || sale.currency.size()>64 ||
         sale.owner.size()>128) return std::nullopt;
     for (unsigned i=0;i<4;++i) {
         double v=legacy.GetNumberAt(i);
@@ -104,7 +103,7 @@ inline Account loadAccount(const std::filesystem::path& dir) {
         return {};
     }
     auto size=std::filesystem::file_size(target,ec);
-    if (ec || size==0 || size>65536) throw std::runtime_error("Повреждён firebase.dp");
+    if (ec || size==0 || size>appConfig.maxCredFile) throw std::runtime_error("Повреждён firebase.dp");
     std::ifstream in(target,std::ios::binary);
     std::string data(size,'\0');
     if (!in.read(data.data(),std::streamsize(size))) throw std::runtime_error("Не читается firebase.dp");
@@ -128,12 +127,12 @@ struct Response { int status=0; std::string body; };
 inline Response request(const wchar_t* target,const wchar_t* method,const std::wstring& path,
                         const std::string& body,const wchar_t* headers) {
     using Handle=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
-    Handle sess(WinHttpOpen(L"POE2FixerPlugin/0.7.4 (+https://github.com/NikZip/MagebloodRoller)",
+    Handle sess(WinHttpOpen(kv::kUserAgentW.data(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
     Handle server(WinHttpConnect(sess.get(),target,INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
     Handle req(WinHttpOpenRequest(server.get(),method,path.c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
     if (!sess || !server || !req ||
-        !WinHttpSetTimeouts(req.get(),3000,4000,6000,8000) ||
+        !WinHttpSetTimeouts(req.get(),appConfig.firebaseTimeouts[0],appConfig.firebaseTimeouts[1],appConfig.firebaseTimeouts[2],appConfig.firebaseTimeouts[3]) ||
         !WinHttpSendRequest(req.get(),headers,-1,body.empty()?nullptr:static_cast<void*>(const_cast<char*>(body.data())),
             DWORD(body.size()),DWORD(body.size()),0) ||
         !WinHttpReceiveResponse(req.get(),nullptr))
@@ -144,7 +143,7 @@ inline Response request(const wchar_t* target,const wchar_t* method,const std::w
     char chunk[8192];
     DWORD n=0;
     do {
-        if (!WinHttpReadData(req.get(),chunk,sizeof(chunk),&n) || response.body.size()+n>8388608)
+        if (!WinHttpReadData(req.get(),chunk,sizeof(chunk),&n) || response.body.size()+n>appConfig.maxFirebaseReply)
             throw std::runtime_error("Firebase: слишком большой ответ");
         response.body.append(chunk,n);
     } while (n);
@@ -163,15 +162,15 @@ inline Json parse(const std::string& body) {
 }
 
 // Firebase отдаёт expiresIn/expires_in то строкой ("3600"), то числом — читаем терпимо
-inline double expiresInOf(const Json& json,const wchar_t* key,double fallback=3600) {
+inline double expiresInOf(const Json& json,const wchar_t* key) {
     try {
         auto text=winrt::to_string(json.GetNamedString(key,L""));
         if (!text.empty()) {
             try { return std::stod(text); } catch (...) {}
         }
     } catch (const winrt::hresult_error&) {}
-    try { return json.GetNamedNumber(key,fallback); } catch (const winrt::hresult_error&) {}
-    return fallback;
+    try { return json.GetNamedNumber(key,appConfig.tokenFallbackSec); } catch (const winrt::hresult_error&) {}
+    return appConfig.tokenFallbackSec;
 }
 
 inline Account authenticate(const Account& account,const std::string& email,const std::string& password) {
@@ -180,13 +179,13 @@ inline Account authenticate(const Account& account,const std::string& email,cons
         if (!result.token.empty() && GetTickCount64()<result.expires) return result;
         if (result.key.empty() || result.refresh.empty()) throw std::runtime_error("Firebase: нет сохранённого доступа");
         std::string body="grant_type=refresh_token&refresh_token="+form(result.refresh);
-        auto json=parse(request(L"securetoken.googleapis.com",L"POST",L"/v1/token?key="+pricing::encode(result.key),
+        auto json=parse(request(appConfig.firebaseAuthHost.c_str(),L"POST",L"/v1/token?key="+pricing::encode(result.key),
             body,L"Content-Type: application/x-www-form-urlencoded\r\n").body);
         if (winrt::to_string(json.GetNamedString(L"user_id",L""))!=result.uid)
             throw std::runtime_error("Firebase: ответ не совпал с учётной записью");
         result.token=winrt::to_string(json.GetNamedString(L"id_token",L""));
         result.refresh=winrt::to_string(json.GetNamedString(L"refresh_token",winrt::to_hstring(result.refresh)));
-        result.expires=GetTickCount64()+(std::max)(int(expiresInOf(json,L"expires_in"))-300,60)*1000;
+        result.expires=GetTickCount64()+(std::max)(int(expiresInOf(json,L"expires_in"))-int(appConfig.tokenMarginSec),int(appConfig.tokenMinSec))*1000;
     } else {
         if (result.key.empty() || email.empty() || password.empty())
             throw std::runtime_error("Укажите Web API key, email и пароль");
@@ -194,13 +193,13 @@ inline Account authenticate(const Account& account,const std::string& email,cons
         payload.SetNamedValue(L"email",Value::CreateStringValue(winrt::to_hstring(email)));
         payload.SetNamedValue(L"password",Value::CreateStringValue(winrt::to_hstring(password)));
         payload.SetNamedValue(L"returnSecureToken",Value::CreateBooleanValue(true));
-        auto json=parse(request(L"identitytoolkit.googleapis.com",L"POST",
+        auto json=parse(request(appConfig.firebaseIdentityHost.c_str(),L"POST",
             L"/v1/accounts:signInWithPassword?key="+pricing::encode(result.key),
             winrt::to_string(payload.Stringify()),L"Content-Type: application/json\r\n").body);
         result.uid=winrt::to_string(json.GetNamedString(L"localId",L""));
         result.token=winrt::to_string(json.GetNamedString(L"idToken",L""));
         result.refresh=winrt::to_string(json.GetNamedString(L"refreshToken",L""));
-        result.expires=GetTickCount64()+(std::max)(int(expiresInOf(json,L"expiresIn"))-300,60)*1000;
+        result.expires=GetTickCount64()+(std::max)(int(expiresInOf(json,L"expiresIn"))-int(appConfig.tokenMarginSec),int(appConfig.tokenMinSec))*1000;
     }
     if (result.uid.empty() || result.token.empty() || result.refresh.empty())
         throw std::runtime_error("Firebase: неполный ответ входа");
@@ -275,11 +274,11 @@ void syncData(Result& result,const std::vector<history::Sale>& local,const Sampl
         return false;
     };
     auto read=[&](const std::wstring& path) {
-        auto body=send(host,L"GET",path+auth,{},L"Accept: application/json\r\n").body;
+        auto body=send(appConfig.firebaseHost.c_str(),L"GET",path+auth,{},L"Accept: application/json\r\n").body;
         return body=="null" || body=="\"\"" ? Json{} : parse(body);
     };
     attempt("Продажи: ",[&] {
-        auto remote=read(groupPath);
+        auto remote=read(appConfig.firebaseSalesPath);
         std::set<std::string> seen;
 
         for (const auto& user:remote) {
@@ -305,35 +304,35 @@ void syncData(Result& result,const std::vector<history::Sale>& local,const Sampl
                 patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(signed_));
             }
         if (patch.Size()) {
-            send(host,L"PATCH",groupPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
+            send(appConfig.firebaseHost.c_str(),L"PATCH",appConfig.firebaseSalesPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",
                 winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
             result.patched=int(patch.Size());
         }
     });
     using Type=winrt::Windows::Data::Json::JsonValueType;
     attempt("Ники: ",[&] {
-        for (const auto& user:read(usersPath)) {
+        for (const auto& user:read(appConfig.firebaseUsersPath)) {
             if (user.Value().ValueType()!=Type::Object) continue;
             const auto nick=winrt::to_string(user.Value().GetObject().GetNamedString(L"nick",L""));
             if (!nick.empty() && nick.size()<=64) result.nicks.emplace(winrt::to_string(user.Key()),nick);
         }
     });
     if (!attempt("Чтение цен: ",[&] {
-        for (const auto& row:read(pricesPath)) {
+        for (const auto& row:read(appConfig.firebasePricesPath)) {
             if (row.Value().ValueType()!=Type::Number) continue;
             const double price=row.Value().GetNumber();
             const auto time=winrt::to_string(row.Key());
-            if (time.size()==20 && time[10]=='T' && time.back()=='Z' && price>0 && price<1000000)
+            if (time.size()==20 && time[10]=='T' && time.back()=='Z' && price>0 && price<appConfig.maxPrice)
                 result.prices[time]=price;
         }
     })) return;
-    if (sample.time.empty() || !(sample.value>0 && sample.value<1000000)) return;
+    if (sample.time.empty() || !(sample.value>0 && sample.value<appConfig.maxPrice)) return;
     attempt("Запись цены: ",[&] {
         const auto next=result.prices.upper_bound(sample.time);
         if (next==result.prices.begin() || (std::prev(next)->first!=sample.time && std::prev(next)->second!=sample.value)) {
             Json patch;
             patch.SetNamedValue(winrt::to_hstring(sample.time),Value::CreateNumberValue(sample.value));
-            send(host,L"PATCH",pricesPath+auth+L"&print=silent",
+            send(appConfig.firebaseHost.c_str(),L"PATCH",appConfig.firebasePricesPath+auth+L"&print=silent",
                 winrt::to_string(patch.Stringify()),L"Content-Type: application/json\r\n");
             result.prices[sample.time]=sample.value;
         }
