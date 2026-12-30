@@ -830,6 +830,35 @@ void testFirebase() {
         throw HttpError(403,"denied");
     });
     check(!calls && denied.unauthorized,"failed read never uploads sales");
+    {
+        // коллизия имён после saleId: "a.b" и "a_b" дают один sanitized-ключ —
+        // без суффикса вторая продажа молча перезаписала бы первую на сервере
+        std::set<std::string> used;
+        check(uniqueSaleId("a.b",used)=="a_b" && uniqueSaleId("a_b",used)=="a_b_2" && uniqueSaleId("a_b",used)=="a_b_3",
+            "uniqueSaleId suffixes sanitized-key collisions");
+        std::string patchBody;
+        auto sendPatch=[&](const wchar_t*,std::wstring_view method,const std::wstring& path,const std::string& data,const wchar_t*) -> Response {
+            if (path.starts_with(appConfig.firebaseSalesPath+L"/")) {
+                check(method==L"PATCH","sales upload uses PATCH");
+                patchBody=data;
+                return {204,{}};
+            }
+            if (path.starts_with(appConfig.firebaseSalesPath+L".json?")) return {200,"null"};
+            if (path.starts_with(appConfig.firebaseUsersPath+L".json?")) return {200,"null"};
+            if (path.starts_with(appConfig.firebasePricesPath+L".json?")) return method==L"GET"?Response{200,"null"}:Response{204,{}};
+            throw std::runtime_error("unexpected path");
+        };
+        history::Sale a,b;
+        a.key="a.b|2026-12-29T15:00:00Z";
+        b.key="a_b|2026-12-29T15:00:00Z";
+        Result colliding;
+        colliding.account.uid="a";
+        syncData(colliding,{a,b},{},sendPatch);
+        auto patch=parse(patchBody);
+        check(colliding.error.empty() && patch.Size()==2 &&
+                patch.HasKey(L"a_b|2026-12-29T15:00:00Z") && patch.HasKey(L"a_b|2026-12-29T15:00:00Z_2"),
+            "colliding sale keys upload under distinct RTDB names");
+    }
     history::Sale sale;
     sale.amount=160;
     sale.currency="divine";
@@ -843,6 +872,18 @@ void testFirebase() {
     check(sales::baseAt(sale,r.prices)==100,"sale base wins");
     winrt::clear_factory_cache();
     winrt::uninit_apartment();
+}
+
+void testSaveAccountRemove() {
+    auto dir=std::filesystem::temp_directory_path()/("firebase-remove-"+std::to_string(GetCurrentThreadId()));
+    std::filesystem::create_directories(dir);
+    bool ok=true;
+    try { salesync::saveAccount(dir,{}); } catch (...) { ok=false; }
+    check(ok,"saveAccount empty on missing file does not throw");
+    { std::ofstream out(dir/"firebase.dp"); out << "x"; }
+    try { salesync::saveAccount(dir,{}); } catch (...) { ok=false; }
+    check(ok && !std::filesystem::exists(dir/"firebase.dp"),"saveAccount empty removes existing file");
+    std::filesystem::remove_all(dir);
 }
 
 void testSalesCache() {
@@ -872,7 +913,7 @@ void testSalesCache() {
 
 int main() {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    try { testSalesCache(); testFirebase(); }
+    try { testSalesCache(); testFirebase(); testSaveAccountRemove(); }
     catch (const winrt::hresult_error& e) { std::printf("HRESULT %08x %s\n",unsigned(e.code()),winrt::to_string(e.message()).c_str()); return 1; }
     catch (const std::exception& e) { std::printf("%s\n",e.what()); return 1; }
     testGoldenDigest();

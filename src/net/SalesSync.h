@@ -25,6 +25,15 @@ inline std::string saleId(const std::string& key) {
     return out;
 }
 
+// Очистка может сплющить разные продажи ("a.b" и "a_b"); внутри одного PATCH
+// добавляем суффикс, чтобы одна не перезаписала другую. Полный ключ хранится
+// в самой записи, поэтому суффиксованные имена при чтении распознаются.
+inline std::string uniqueSaleId(const std::string& key,std::set<std::string>& used) {
+    std::string name=saleId(key);
+    for (int n=2; !used.insert(name).second; ++n) name=saleId(key)+"_"+std::to_string(n);
+    return name;
+}
+
 inline Json serialize(const history::Sale& sale) {
     Json json;
     history::put(json,L"key",sale.key);
@@ -80,6 +89,8 @@ inline void saveAccount(const std::filesystem::path& dir,const Account& account)
     auto target=credFile(dir);
     if (account.uid.empty()) {
         std::filesystem::remove(target,ec);
+        // провал удаления не молчим: иначе при следующем запуске аккаунт вернётся из файла
+        if (ec) throw std::runtime_error("Не удалось удалить firebase.dp: "+ec.message());
         return;
     }
     std::filesystem::create_directories(dir,ec);
@@ -295,13 +306,14 @@ void syncData(Result& result,const std::vector<history::Sale>& local,const Sampl
             }
         }
         Json patch;
+        std::set<std::string> used;
         for (const auto& sale:local)
             // чужую продажу под своим uid не выгружаем: локальный список хранит всю историю группы,
             // и пропавшая на сервере чужая запись иначе вернулась бы с нашим владельцем
             if (!seen.count(sale.key) && (sale.owner.empty() || sale.owner==account.uid)) {
                 auto signed_=sale;
                 if (signed_.owner.empty()) signed_.owner=account.uid;
-                patch.SetNamedValue(winrt::to_hstring(saleId(sale.key)),salesync::serialize(signed_));
+                patch.SetNamedValue(winrt::to_hstring(uniqueSaleId(sale.key,used)),salesync::serialize(signed_));
             }
         if (patch.Size()) {
             send(appConfig.firebaseHost.c_str(),L"PATCH",appConfig.firebaseSalesPath+L"/"+pricing::encode(account.uid)+auth+L"&print=silent",

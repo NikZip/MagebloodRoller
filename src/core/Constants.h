@@ -5,10 +5,10 @@
 // из секции [Consts] roller.ini (loadConsts в src/MagebloodRoller.cpp) до запуска фоновых задач,
 // дальше только чтение. Чистый заголовок: только std, никаких Win32/winrt.
 #ifndef POEFIXER_PLUGIN_VERSION
-#define POEFIXER_PLUGIN_VERSION "0.8.5"
+#define POEFIXER_PLUGIN_VERSION "0.8.6"
 #endif
 #ifndef POEFIXER_PLUGIN_VERSION_W
-#define POEFIXER_PLUGIN_VERSION_W L"0.8.5"   // держать в синхроне с POEFIXER_PLUGIN_VERSION
+#define POEFIXER_PLUGIN_VERSION_W L"0.8.6"   // держать в синхроне с POEFIXER_PLUGIN_VERSION
 #endif
 
 #include <array>

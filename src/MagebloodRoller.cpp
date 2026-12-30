@@ -1994,7 +1994,7 @@ public:
                 ImGui::SameLine();
                 ImGui::TextColored(green,"Сохранена");
                 ImGui::SameLine();
-                if (ImGui::Button("Отключить")) {
+                if (ImGui::Button("Отключить##session")) {
                     session::remove(dataFolder);
                     sessionEssid.clear();
                     sessionCf.clear();
@@ -2116,12 +2116,15 @@ public:
                     syncNext=0;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Отключить")) {
-                    try { salesync::saveAccount(dataFolder,{}); } catch (...) {}
+                // ##firebase обязателен: у cookie-сессии выше такая же кнопка «Отключить»,
+                // при одинаковых ID срабатывала бы первая (FAQ ImGui: ID collision)
+                if (ImGui::Button("Отключить##firebase")) {
+                    account={};
                     discardSync=syncTask.valid();
                     priceQueue={};
-                    account={};
                     syncStatus="Firebase отключён";
+                    try { salesync::saveAccount(dataFolder,{}); }
+                    catch (const std::exception& e) { syncStatus="Firebase отключён, но firebase.dp не удалён — при следующем запуске аккаунт вернётся. "+std::string(e.what()); }
                 }
             }
             if (!syncStatus.empty()) ImGui::TextWrapped("%s",syncStatus.c_str());
