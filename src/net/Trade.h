@@ -237,6 +237,9 @@ struct Market {
         if (!changed && !pool.empty()) {
             health[cursor]={r.elapsed,r.offline?now+appConfig.offlinePauseMs:0,true,r.error.empty()};
             if (r.rate) health[cursor].retryAt=(std::max)(health[cursor].retryAt,now+r.delay+1000);
+            // Ошибка маршрута (не пустая база — она не вина маршрута): backoff вдвое дольше
+            // интервала повтора ошибки, иначе «резерв при сбое» залипал бы на одном маршруте
+            else if (!noBase && !r.error.empty()) health[cursor].retryAt=(std::max)(health[cursor].retryAt,now+2*appConfig.statusOtherMs);
             if (r.offline && r.delay==appConfig.statusOtherMs && pick(now)<pool.size()) r.delay=int(appConfig.defaultDelayMs);
             if (r.offline || r.rate || (r.error.empty() && mode==3 && !pendingLeague.empty()))
                 cursor=(cursor+1)%pool.size();

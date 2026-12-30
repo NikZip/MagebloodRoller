@@ -789,10 +789,10 @@ void testFirebase() {
     check(market.base==130 && market.baseNext==601000 && market.freshBase,"fresh trade sample");
     check(pricing::needsMarket(false,true,false) && !pricing::needsMarket(false,false,true) && pricing::needsMarket(true,false,true),"background market independent of bag and overlay");
     market.freshBase=false;
-    std::promise<pricing::Reply> empty;
-    market.task=empty.get_future();
-    empty.set_value({});
+    market.task=std::async(std::launch::async,[](){return pricing::Reply{};});
+    market.task.wait();
     market.finish(601000);
+    market.task={};  // future готов: деструктор blocked-wait не допускает
     check(market.base==130 && !market.freshBase && market.baseNext==661000 && !market.error.empty(),"empty result retries in one minute without replacing previous price");
     PriceQueue queue;
     queue.offer({"first",120});
@@ -911,9 +911,160 @@ void testSalesCache() {
     }
 }
 
+void testRouteSwitching() {
+    using namespace pricing;
+    Market m;
+    const uint64_t t=Budget::now();
+    const uint64_t ms=t*1000;
+    m.configure(2,"socks5://p1:1080,socks5://p2:1081");
+    check(m.pool.size()==3 && m.pool[0].empty(),"system first, then proxies");
+    auto fill=[&](size_t idx) { m.store.get(m.pool[idx]).times.assign(3,t-1); };
+    auto clearBudget=[&](size_t idx) { auto& b=m.store.get(m.pool[idx]); b.times.clear(); b.pause=0; };
+    auto deliver=[&](Reply r) {
+        std::promise<Reply> p;
+        m.task=p.get_future();
+        p.set_value(std::move(r));
+        m.pendingRoute=m.pool[m.cursor];
+        m.task.wait();
+        m.finish(ms);
+        m.task={};
+    };
+    check(m.pick(ms)==0,"starts on system route");
+    fill(0);
+    check(m.pick(ms)==1,"system budget full falls to proxy 1");
+    fill(1);
+    check(m.pick(ms)==2,"proxy 1 full falls to proxy 2");
+    fill(2);
+    check(m.pick(ms)==m.pool.size(),"all routes full — no dispatch");
+    clearBudget(2);
+    check(m.pick(ms)==2,"freed proxy 2 picked again");
+    clearBudget(0);
+    check(m.pick(ms)==0,"freed system route preferred again");
+    {
+        clearBudget(0); clearBudget(1); clearBudget(2);
+        Reply rate;
+        rate.rate=true;
+        rate.delay=60000;
+        rate.error="Трейд: HTTP 429";
+        deliver(rate);
+        check(m.store.get(m.pool[0]).pause>ms/1000 && m.pick(ms)==1,"429 pauses system route, next check goes to proxy 1");
+        m.cursor=1;
+        fill(1);
+        Reply rate2;
+        rate2.rate=true;
+        rate2.delay=60000;
+        rate2.error="Трейд: HTTP 429";
+        deliver(rate2);
+        check(m.pick(ms)==2,"proxy 1 rate-limited, next check goes to proxy 2");
+        m.cursor=2;
+        fill(2);
+        Reply rate3;
+        rate3.rate=true;
+        rate3.delay=60000;
+        rate3.error="Трейд: HTTP 429";
+        deliver(rate3);
+        check(m.pick(ms)==m.pool.size(),"all three rate-limited — no dispatch");
+    }
+    {
+        clearBudget(0); clearBudget(1); clearBudget(2);
+        m.health.assign(m.pool.size(),Market::Health{});
+        m.cursor=0;
+        fill(0);
+        Reply off;
+        off.offline=true;
+        off.delay=30000;
+        off.error="Трейд недоступен";
+        deliver(off);
+        check(m.health[0].retryAt>ms && m.pick(ms)==1,"offline route skipped while paused");
+    }
+    {
+        Market m2;
+        m2.configure(2,"socks5://p1:1080,socks5://p2:1081");
+        const uint64_t t2=Budget::now(), ms2=t2*1000;
+        auto fill2=[&](size_t idx) { m2.store.get(m2.pool[idx]).times.assign(3,t2-1); };
+        auto deliver2=[&](Reply r) {
+            std::promise<Reply> p;
+            m2.task=p.get_future();
+            p.set_value(std::move(r));
+            m2.pendingRoute=m2.pool[m2.cursor];
+            m2.task.wait();
+            m2.finish(ms2);
+            m2.task={};
+        };
+        Reply err;
+        err.error="Трейд: HTTP 503";
+        err.delay=30000;
+        deliver2(err);
+        check(m2.health[0].retryAt>ms2 && m2.pick(ms2)==1,"route error backs off twice the retry interval, next check goes to proxy 1");
+        check(m2.store.get(m2.pool[0]).pause<=ms2/1000,"route error does not consume budget");
+        Market m3;
+        m3.configure(2,"socks5://p1:1080,socks5://p2:1081");
+        m3.pendingLeague=m3.league="Standard";
+        m3.pendingBase=true;
+        m3.store.get(m3.pool[0]).reserve();
+        std::promise<Reply> p3;
+        m3.task=p3.get_future();
+        p3.set_value(Reply{});
+        m3.pendingRoute=m3.pool[0];
+        m3.task.wait();
+        m3.finish(ms2);
+        m3.task={};
+        check(!m3.error.empty() && m3.health[0].retryAt==0 && m3.pick(ms2)==0,
+            "empty base search keeps the same route (not a route failure)");
+        check(m3.baseNext==ms2+(std::max)(uint64_t(appConfig.baseFallbackMs),uint64_t(4000)),
+            "empty base search retries with fallback interval");
+    }
+    {
+        Market m4;
+        m4.configure(2,"socks5://p1:1080,socks5://p2:1081");
+        const uint64_t t4=Budget::now();
+        m4.pendingLeague=m4.league="Standard";
+        std::promise<Reply> p4;
+        m4.task=p4.get_future();
+        Reply ok;
+        ok.amount=130;
+        p4.set_value(ok);
+        m4.pendingRoute=m4.pool[0];
+        m4.task.wait();
+        m4.finish(t4*1000);
+        m4.task={};
+        check(m4.cache.size()==1 && m4.health[0].retryAt==0 && m4.pick(t4*1000)==0,
+            "empty belt search with success stays on the route");
+    }
+    {
+        Market m5;
+        m5.configure(3,"socks5://p1:1080,socks5://p2:1081");
+        const uint64_t t5=Budget::now(), ms5=t5*1000;
+        m5.pendingLeague=m5.league="Standard";
+        auto fill5=[&](size_t idx) { m5.store.get(m5.pool[idx]).times.assign(3,t5-1); };
+        auto deliver5=[&](Reply r) {
+            std::promise<Reply> p;
+            m5.task=p.get_future();
+            p.set_value(std::move(r));
+            m5.pendingRoute=m5.pool[m5.cursor];
+            m5.task.wait();
+            m5.finish(ms5);
+            m5.task={};
+        };
+        check(m5.pick(ms5)==0,"cycle mode starts at cursor");
+        Reply ok;
+        ok.amount=130;
+        deliver5(ok);
+        check(m5.cursor==1,"cycle mode advances cursor after successful belt search");
+        check(m5.pick(ms5)==1,"cycle mode picks from cursor");
+        fill5(1);
+        Reply err;
+        err.error="Трейд: HTTP 503";
+        err.delay=30000;
+        deliver5(err);
+        check(m5.cursor==1 && m5.health[1].retryAt>ms5 && m5.pick(ms5)==2,
+            "cycle mode skips error route and continues from cursor");
+    }
+}
+
 int main() {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    try { testSalesCache(); testFirebase(); testSaveAccountRemove(); }
+    try { testSalesCache(); testFirebase(); testSaveAccountRemove(); testRouteSwitching(); }
     catch (const winrt::hresult_error& e) { std::printf("HRESULT %08x %s\n",unsigned(e.code()),winrt::to_string(e.message()).c_str()); return 1; }
     catch (const std::exception& e) { std::printf("%s\n",e.what()); return 1; }
     testGoldenDigest();
