@@ -14,11 +14,15 @@ struct Filter {
     bool exact=false;
     constexpr bool operator==(const Filter&) const = default;
 };
+constexpr std::optional<Filter> filterFor(const std::optional<roller::Mageblood>& belt,bool exact) {
+    if (!belt) return std::nullopt;
+    const int effect=belt->effect;
+    if ((exact || belt->group.duplicates) && (effect<kv::kEffectMin || effect>kv::kEffectMax)) return std::nullopt;
+    for (int id:belt->group.ids) if (id>=0 && roller::nameOf(id).empty()) return std::nullopt;
+    return Filter{belt->group,exact?effect:belt->group.duplicates?effect-kv::kDupEffectOffset:0,1,exact};
+}
 constexpr std::optional<Filter> filterFor(const roller::Legacy& values,int effect,bool exact=false) {
-    auto group=roller::groupOf(values);
-    if (!group || ((exact || group->duplicates) && (effect<kv::kEffectMin || effect>kv::kEffectMax))) return std::nullopt;
-    for (int id:values) if (roller::nameOf(id).empty()) return std::nullopt;
-    return Filter{*group,exact?effect:group->duplicates?effect-kv::kDupEffectOffset:0,1,exact};
+    return filterFor(roller::makeMageblood(values,effect),exact);
 }
 struct Listing {
     roller::Legacy values;

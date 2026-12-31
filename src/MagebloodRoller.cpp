@@ -5,8 +5,10 @@
 #include "core/JournalFiles.h"
 #include "core/LegacyColors.h"
 #include "core/Roll.h"
+#include "core/RuleEditor.h"
 #include "core/SalesRules.h"
 #include "core/SalesSummary.h"
+#include "core/SaleLabel.h"
 #include "net/Trade.h"
 #include "net/Session.h"
 #include "net/TradeHistory.h"
@@ -44,6 +46,7 @@ struct Belt {
     bool readable=true;
     std::string raw;
     int effect=-1;
+    std::optional<Mageblood> mageblood() const { return makeMageblood(values,effect); }
 };
 struct Wallet {
     int total=0;
@@ -116,7 +119,6 @@ std::string describeValues(const int* values,int count) {
     return text;
 }
 std::string describeLegacy(const Legacy& values) { return describeValues(values.data(),int(values.size())); }
-std::string describeSorted(const Legacy& values) { auto sorted=combination(values); return describeLegacy(sorted); }
 std::string describeRule(const roller::Rule& rule) { return describeValues(rule.ids.data(),rule.size); }
 
 
@@ -133,12 +135,6 @@ std::string relativeTime(unsigned stamp) {
     return std::to_string(ago/(86400u*30))+" мес назад";
 }
 
-bool parseLegacyKey(const std::string& text,Legacy& out) {
-    std::vector<int> ids;
-    if (!parseIdList(text,ids) || ids.size()!=4) return false;
-    out=combination(Legacy{ids[0],ids[1],ids[2],ids[3]});
-    return true;
-}
 bool parseAmount(const std::string& text,double& out) {
     if (text.empty()) return false;
     char* end=nullptr;
@@ -148,16 +144,8 @@ bool parseAmount(const std::string& text,double& out) {
     out=parsed;
     return true;
 }
-std::string formatAmount(double value) {
-    char buffer[64];
-    std::snprintf(buffer,sizeof(buffer),"%.6f",value);
-    std::string text=buffer;
-    while (!text.empty() && text.back()=='0') text.pop_back();
-    if (!text.empty() && text.back()=='.') text.pop_back();
-    return text.empty()?"0":text;
-}
-// Сумма с явным знаком: форматAmount сам ставит минус, плюс добавляем только положительному.
-std::string signedAmount(double value) { return value>=0 ? std::string("+")+formatAmount(value) : formatAmount(value); }
+using sales::formatAmount;
+using sales::signedAmount;
 // Состав пояса крашеными именами с переносом по ширине: четыре полных имени в ячейку не помещаются
 // и без переноса обрезались бы. Повторы id показываются повторами — они и есть дубли пояса.
 void drawChips(const roller::Legacy& values,float width) {
@@ -578,7 +566,7 @@ class Roller final : public PluginSDK::Plugin {
     bool tradeAuth=false;   // «Свой аккаунт»: запросы к трейду с кукой POESESSID из session.dp
     std::string priceLabel(const Belt& belt,uint64_t now,bool exact) const {
         if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) return "—";
-        auto filter=pricing::filterFor(belt.values,belt.effect,exact);
+        auto filter=pricing::filterFor(belt.mageblood(),exact);
         if (!filter) return "ERR";
         auto target=market.resolve(*filter,now);
         auto quote=market.find(target,now);
@@ -591,7 +579,9 @@ class Roller final : public PluginSDK::Plugin {
         if (!snap.Ready || !grid.Valid || grid.CellSize<1) return;
         auto draw=ctx()->Game.IsMenuVisible()?ImGui::GetBackgroundDrawList():ImGui::GetForegroundDrawList();
         for (const auto& belt:belts) {
-            if (!belt.eligible || !belt.readable || rules.decide(belt.values,belt.effect)!=Keep) continue;
+            if (!belt.eligible || !belt.readable) continue;
+            const auto decision=rules.decide(belt.values,belt.effect);
+            if (decision!=Keep) continue;
             auto it=std::ranges::find(snap.Value.Items,belt.target.address,&Item::Address);
             if (it==snap.Value.Items.end()) continue;
             float x=it->ScreenValid?it->ScreenX:grid.GridScreenX+it->SlotX*grid.CellSize;
@@ -606,17 +596,9 @@ class Roller final : public PluginSDK::Plugin {
                 draw->AddRectFilled({pos.x-2,pos.y-1},{pos.x+size.x*scale+2,pos.y+size.y*scale+1},IM_COL32(0,0,0,200),2);
                 draw->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,pos,exact?IM_COL32(80,255,110,255):IM_COL32(255,225,45,255),text.c_str());
             }
-            const history::Sale* sold=history::bestFor(historySales,belt.values,belt.effect);
-            if (sold && sales::isDivine(sold->currency)) {
-                // оверлей показывает профит от базы и эффект; без известной базы профит не посчитать
-                std::string text;
-                ImU32 color=IM_COL32(255,255,255,255);
-                if (const auto base=resolveBase(*sold); base>0) {
-                    const double profit=sold->amount-base;
-                    text=signedAmount(profit);
-                    if (sold->effect>=0) text+="/"+std::to_string(sold->effect)+"%";
-                    color=profit>0?IM_COL32(110,255,140,255):(profit<0?IM_COL32(255,110,110,255):IM_COL32(255,255,255,255));
-                } else text="—";
+            if (auto label=sales::saleLabel(historySales,historyPrices,belt.values,belt.effect,decision)) {
+                const auto& text=label->text;
+                const ImU32 color=IM_COL32(label->r,label->g,label->b,255);
                 float h=it->ScreenValid?it->ScreenH:it->Height*grid.CellSize;
                 auto size=ImGui::CalcTextSize(text.c_str());
                 float scale=(std::min)(1.0f,(w/2-5)/(std::max)(1.0f,size.x));
@@ -771,11 +753,7 @@ class Roller final : public PluginSDK::Plugin {
     }
 
     int groupSort=0,groupFilter=0;
-    bool comboPicked[16]={};
-    int comboThrough=30;
-    // Режим конструктора: 0 «Точный» (2–4 Legacy, остальные слоты любые, при четырёх — точный состав),
-    // 1 «Дубль» (2–3 Legacy, дубли допустимы)
-    int comboMode=0;
+    RuleEditor editor;
     // Состояние сворачиваемых секций вкладок; хранится в roller.ini
     bool sectionExcOpen=true,sectionNewOpen=true,sectionRulesOpen=true,sectionSalesOpen=true,sectionHistOpen=true;
     unsigned nowStamp() const { return unsigned(std::time(nullptr)); }
@@ -1322,9 +1300,9 @@ public:
             if (pricing::needsMarket(showPrices,!account.uid.empty(),market.leagues.empty() || bagReady))
                 market.update(belts,rules,now,showPrices && bagReady);
         }
-        if ((showPrices || !historySales.empty()) && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
+        if ((sales::showOverlay(showPrices,historySales)) && active && phase==Idle && ctx()->Game.IsAttached()) drawPrices(now);
     }
-    bool WantsOverlay() const override { return showPrices || !historySales.empty() || phase!=Idle || GetTickCount64()<noticeUntil; }
+    bool WantsOverlay() const override { return sales::showOverlay(showPrices,historySales) || phase!=Idle || GetTickCount64()<noticeUntil; }
     void DrawSettings() override {
         if (!ctx()->ImGuiContext) return;
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
@@ -1506,12 +1484,11 @@ public:
                 ImGui::Indent(8.0f);
                 for (int i=0;i<int(IM_ARRAYSIZE(knownLegacy));++i) {
                     auto entry=knownLegacy[i];
-                    bool checked=rules.isExcluded(entry.id);
+                    bool checked=editor.isExcluded(rules,entry.id);
                     std::string label(entry.name);
                     if (i && i%7!=0) ImGui::SameLine();
                     const bool colored=legacyText(entry.id);
-                    if (ImGui::Checkbox(label.c_str(),&checked)) {
-                        rules.toggle(entry.id);
+                    if (ImGui::Checkbox(label.c_str(),&checked) && editor.setExcluded(rules,entry.id,checked)) {
                         saveJournal();
                         recomputeVerdicts();
                     }
@@ -1534,61 +1511,48 @@ public:
             if (section("Новое правило",sectionNewOpen)) {
                 ImGui::Indent(8.0f);
                 ImGui::PushID("ruleEditor");
-                std::vector<int> pickedIds;
-                for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) if (comboPicked[knownLegacy[j].id]) pickedIds.push_back(knownLegacy[j].id);
-                std::sort(pickedIds.begin(),pickedIds.end());
+                using Mode=RuleEditor::Mode;
                 ImGui::TextUnformatted("Новое правило, содержит:");
                 for (int j=0;j<int(IM_ARRAYSIZE(knownLegacy));++j) {
                     int id=knownLegacy[j].id;
                     if (j && j%7!=0) ImGui::SameLine();
-                    bool on=comboPicked[id];
-                    bool disable=pickedIds.size()>=4 && !on;
+                    bool on=editor.picked(id);
+                    bool disable=!editor.canToggle(id);
                     if (disable) ImGui::BeginDisabled(true);
                     const bool colored=legacyText(id);
                     std::string label(knownLegacy[j].name);
-                    ImGui::Checkbox(label.c_str(),&comboPicked[id]);
+                    if (ImGui::Checkbox(label.c_str(),&on)) editor.toggle(id);
                     if (colored) ImGui::PopStyleColor();
                     if (disable) ImGui::EndDisabled();
                 }
-                // «Точный» требует 2–4 выбранных Legacy (остальные слоты «любые», при четырёх пояс точный),
-                // «Дубль» — 2–3: четырёх разных флаконов с дублями не бывает, один — это исключение
-                const int n=int(pickedIds.size());
-                const bool exactAvail=n>=2, dupAvail=n>=2&&n<=3;
-                int effective=comboMode;
-                if (effective==0 && !exactAvail) effective=dupAvail?1:-1;
-                else if (effective==1 && !dupAvail) effective=exactAvail?0:-1;
-                const bool exact=effective==0 && n==4;
-                const bool noDup=effective==0 && n<4;
                 ImGui::TextUnformatted("Роллить до:");
                 ImGui::SameLine();
                 ImGui::PushID("ruleThrough");
-                threshold(comboThrough);
+                threshold(editor.through);
                 ImGui::PopID();
                 ImGui::SameLine();
                 ImGui::TextDisabled("тип:");
                 ImGui::SameLine();
-                auto modeButton=[&](int mode,const char* label,bool enabled){
-                    const bool active=effective==mode;
+                auto modeButton=[&](Mode mode,const char* label){
+                    const bool enabled=editor.available(mode);
+                    const bool active=editor.active()==mode;
                     if (active) ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.44f,0.72f,1.0f));
                     if (!enabled) ImGui::BeginDisabled(true);
-                    if (ImGui::SmallButton(label) && !active) { comboMode=mode; comboHint.clear(); }
+                    if (ImGui::SmallButton(label) && !active) { editor.select(mode); comboHint.clear(); }
                     if (!enabled) ImGui::EndDisabled();
                     if (active) ImGui::PopStyleColor();
                 };
-                modeButton(0,"Точный",exactAvail);
+                modeButton(Mode::Exact,"Точный");
                 ImGui::SameLine();
-                modeButton(1,"Дубль",dupAvail);
-                roller::Rule pickedCombo;
-                pickedCombo.size=int(pickedIds.size());
-                for (int i=0;i<pickedCombo.size;++i) pickedCombo.ids[i]=pickedIds[i];
-                pickedCombo.exact=exact;
-                pickedCombo.through=comboThrough;
-                pickedCombo.noDup=noDup;
+                modeButton(Mode::Duplicate,"Дубль");
+                const auto pickedCombo=editor.draft();
+                const int n=pickedCombo.size;
                 ImGui::TextUnformatted("Получится:");
                 ImGui::SameLine();
                 if (n<2) ImGui::TextDisabled(n==1?"один Legacy — это исключение, отметь его в «Всегда исключать»":"выберите Legacy");
                 else {
-                    for (int id:pickedIds) {
+                    for (int i=0;i<n;++i) {
+                        const int id=pickedCombo.ids[i];
                         ImGui::SameLine();
                         const bool colored=legacyText(id);
                         const std::string chip(nameOf(id));
@@ -1597,17 +1561,14 @@ public:
                     }
                     ImGui::SameLine();
                     ImGui::TextDisabled("· %s · до %d%%",
-                        exact?"этот состав целиком":noDup?"пояс без дублей содержит состав, остальные слоты любые":"пояс содержит состав, дубли допустимы",comboThrough);
+                        pickedCombo.exact?"этот состав целиком":pickedCombo.noDup?"пояс без дублей содержит состав, остальные слоты любые":"пояс содержит состав, дубли допустимы",pickedCombo.through);
                     if (pickedCombo.valid()) {
                         ImGui::Text("покрывает %d групп",sales::coverageCount(rules,pickedCombo));
                         // какой пояс из рюкзака будет рероллиться этим правилом
                         ImGui::TextDisabled("Под правило рероллится:");
-                        roller::Rules probe;
                         int shown=0;
                         for (const auto& belt:belts) {
-                            if (!belt.eligible) continue;   // нечитаемый/испорченный пояс не рероллится
-                            const auto group=roller::groupOf(belt.values);
-                            if (!group || !probe.matchesSale(belt.values,*group,pickedCombo)) continue;
+                            if (!belt.eligible || !editor.preview(belt.values,pickedCombo)) continue;
                             if (shown==8) { ImGui::TextDisabled("…"); break; }
                             drawChips(belt.values,ImGui::GetContentRegionAvail().x);
                             if (belt.effect>=0) { ImGui::SameLine(); ImGui::TextDisabled("· %d%%",belt.effect); }
@@ -1616,13 +1577,12 @@ public:
                         if (!shown) ImGui::TextDisabled("нет подходящих поясов в рюкзаке");
                     }
                 }
-                if (effective<0) ImGui::BeginDisabled(true);
+                ImGui::BeginDisabled(!pickedCombo.valid());
                 if (ImGui::Button("Добавить правило")) {
-                    if (n<2) comboHint=n==1?"Один Legacy — это исключение, отметь его в «Всегда исключать»":"Выберите Legacy";
-                    else if (!rules.addRule(pickedIds,comboThrough,exact,noDup)) comboHint=exact?"Такой состав уже исключён":"Такое сочетание уже добавлено";
-                    else { rules.rules.back().changed=nowStamp(); for (auto& b:comboPicked) b=false; comboMode=0; comboHint.clear(); saveJournal(); recomputeVerdicts(); }
+                    if (!editor.add(rules,nowStamp())) comboHint=pickedCombo.exact?"Такой состав уже исключён":"Такое сочетание уже добавлено";
+                    else { comboHint.clear(); saveJournal(); recomputeVerdicts(); }
                 }
-                if (effective<0) ImGui::EndDisabled();
+                ImGui::EndDisabled();
                 if (!comboHint.empty()) { ImGui::SameLine(); ImGui::TextColored(red,"%s",comboHint.c_str()); }
                 ImGui::PopID();
                 ImGui::Unindent(8.0f);
@@ -1843,7 +1803,7 @@ public:
                     ImGui::PushID(i);
                     auto when=sale->time.size()>=10?sale->time.substr(0,10):sale->time;
                     auto grp=roller::groupOf(sale->legacy);
-                    std::string comp=grp?describeValues(grp->ids.data(),4-grp->duplicates):describeSorted(sale->legacy);
+                    std::string comp=grp?describeValues(grp->ids.data(),4-grp->duplicates):describeLegacy(sale->legacy);
                     std::string dupText=(grp&&grp->duplicates>0)?" · "+std::to_string(grp->duplicates)+" дуб.":"";
                     ImGui::TextDisabled("%s · %s %s — %s%s · эффект %d%% · %d чар. · %s",when.c_str(),formatAmount(sale->amount).c_str(),sale->currency.c_str(),comp.c_str(),dupText.c_str(),sale->effect,sale->charms,sale->league.c_str());
                     if (v.state==sales::SaleState::Conflict) {
@@ -1943,7 +1903,7 @@ public:
                         ImGui::TableSetColumnIndex(4);
                         if (result!=Keep) ImGui::TextDisabled("—");
                         else for (bool exact:{false,true}) {
-                            auto filter=pricing::filterFor(belt.values,belt.effect,exact);
+                            auto filter=pricing::filterFor(belt.mageblood(),exact);
                             ImGui::TextColored(exact?ImVec4(0.3f,1,0.43f,1):ImVec4(1,0.88f,0.18f,1),"%s",priceLabel(belt,GetTickCount64(),exact).c_str());
                             if (ImGui::IsItemHovered()) {
                                 if (filter) *filter=market.resolve(*filter,GetTickCount64());

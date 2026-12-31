@@ -323,8 +323,9 @@ struct Market {
             bool found=false;
             for (auto& b:belts) {
                 if (!b.eligible || !b.readable || rules.decide(b.values,b.effect)!=roller::Keep) continue;
+                const auto belt=b.mageblood();
                 for (bool exact:{false,true}) {
-                    auto f=filterFor(b.values,b.effect,exact);
+                    auto f=filterFor(belt,exact);
                     if (!f) continue;
                     auto target=resolve(*f,now);
                     if (!find(target,now)) {

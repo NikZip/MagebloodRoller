@@ -6,6 +6,8 @@
 #include "core/Roll.h"
 #include "core/SalesRules.h"
 #include "core/SalesSummary.h"
+#include "core/SaleLabel.h"
+#include "core/RuleEditor.h"
 
 #include <cmath>
 #include <cstdio>
@@ -55,7 +57,8 @@ const Belt kBelts[]={
 const int kThresholds[]={25,30,35,45,50};
 
 std::vector<int> uniqueIds(const roller::Legacy& values) {
-    auto sorted=roller::combination(values);
+    auto sorted=values;
+    std::sort(sorted.begin(),sorted.end());
     const auto end=std::unique(sorted.begin(),sorted.end());
     return {sorted.begin(),end};
 }
@@ -746,9 +749,24 @@ void testLower() {
 
 #include "net/SalesSync.h"
 
+void testSaleSources() {
+    auto entry=history::Json::Parse(LR"({"item_id":"123","time":"2026-01-02","price":{"amount":150,"currency":"divine"},"item":{"name":"Mageblood","explicitMods":["Legacy of Gold","Legacy of Jade","Legacy of Jade","Legacy of Silver","All Mage's Legacies have 43%"]}})");
+    const auto sale=history::parseSale(entry);
+    const auto expected=roller::makeMageblood({5,5,7,11},43);
+    check(sale && sale->mageblood()==expected,"Trade: нормализованная группа и процент");
+    if (!sale) return;
+    history::Sale cached;
+    check(history::deserialize(history::serialize(*sale),cached) && cached.mageblood()==expected,"кэш: тот же состав");
+    const auto remote=salesync::deserialize(salesync::serialize(*sale));
+    check(remote && remote->mageblood()==expected,"Firebase: тот же состав");
+    cached.hasLegacy=false;
+    check(!cached.mageblood(),"нет распознанных Legacy — нет модели");
+}
+
 void testFirebase() {
     using namespace salesync;
     winrt::init_apartment();
+    testSaleSources();
     std::string prices="\"\"",written;
     bool deny=false;
     auto send=[&](const wchar_t*,std::wstring_view method,const std::wstring& path,const std::string& data,const wchar_t*) -> Response {
@@ -1071,11 +1089,209 @@ void testTradeHeaders() {
         "account trade request carries POESESSID cookie");
 }
 
+void testMagebloodGroups() {
+    using namespace roller;
+    auto permutations=[](Legacy raw,Group expected) {
+        do {
+            check(groupOf(raw)==expected,"состав и число дублей не зависят от порядка и повторяемого Legacy");
+        } while (std::next_permutation(raw.begin(),raw.end()));
+    };
+    permutations({1,1,1,1},{{1,-1,-1,-1},3});
+    for (Legacy raw:{Legacy{1,1,1,2},Legacy{1,1,2,2},Legacy{1,2,2,2}}) permutations(raw,{{1,2,-1,-1},2});
+    for (Legacy raw:{Legacy{1,1,2,3},Legacy{1,2,2,3},Legacy{1,2,3,3}}) permutations(raw,{{1,2,3,-1},1});
+    permutations({1,2,3,4},{{1,2,3,4},0});
+    permutations({0,0,65535,65535},{{0,65535,-1,-1},2});
+    check(!groupOf({-1,2,3,4}) && !groupOf({1,2,3,65536}),"границы ID");
+    check(groupOf({1,1,2,3})!=groupOf({1,1,2,4}) && groupOf({1,1,2,3})!=groupOf({1,2,3,4}),"разные группы");
+}
+
+history::Sale soldBelt(roller::Legacy raw,int effect,const char* time="2026-01-02") {
+    history::Sale s;
+    s.hasLegacy=true; s.legacy=raw; s.effect=effect; s.time=time;
+    s.amount=150; s.currency="divine"; s.base=100;
+    return s;
+}
+
+void testBestForGroup() {
+    using history::bestFor;
+    const roller::Legacy belt{5,5,7,11};
+    std::vector sales{soldBelt({5,7,7,11},43)};
+    check(bestFor(sales,belt,42)==&sales[0],"история AABC находит ABBC");
+    check(!bestFor(sales,{5,5,7,12},42),"другая группа не подходит");
+    sales={soldBelt({5,5,7,7},43)};
+    check(bestFor(sales,{5,5,5,7},42)==&sales[0],"история AAAB находит AABB");
+    sales={soldBelt(belt,49),soldBelt({5,7,11,11},41,"2026-01-01"),soldBelt({5,7,7,11},43)};
+    check(bestFor(sales,belt,42)==&sales[2],"ближайший эффект, затем свежесть");
+    sales={soldBelt({5,7,11,2},42,"2026-01-01"),soldBelt({2,5,7,11},25)};
+    check(bestFor(sales,{2,5,7,11},42)==&sales[1],"без дублей важна дата, а не процент");
+    sales={soldBelt(belt,-1)};
+    check(!bestFor(sales,belt,42),"дубли без процента продажи пропускаются");
+    sales={soldBelt({-1,5,7,11},42)};
+    check(!bestFor(sales,{-1,5,7,11},42),"невалидные составы не совпадают");
+}
+
+void testGroupConsumers() {
+    using namespace roller;
+    const Legacy belt{5,5,7,11};
+    const auto normal=pricing::filterFor(belt,42),exact=pricing::filterFor(belt,42,true);
+    check(normal && normal->effectMin==39 && exact && exact->effectMin==42,"рынок: обычный и точный пороги");
+    const auto plain=pricing::filterFor({5,7,11,2},42);
+    check(plain && !plain->effectMin,"без дублей обычный поиск без порога");
+    for (Legacy raw:{belt,Legacy{5,7,7,11},Legacy{11,7,5,11}}) {
+        auto rules=rulesWithoutExcluded();
+        rules.addRule({5,7,11},30,true);
+        rules.addRule({5,7},35);
+        rules.addRule({7,11},50,false,true);
+        const auto sale=soldBelt(raw,35);
+        const auto verdict=sales::saleVerdict(rules,sale);
+        check(rules.decide(raw,35)==Roll && rules.decide(raw,36)==Keep && rules.decide(raw,-1)==roller::Unknown,"граница реролла и noDup одинаковы для группы");
+        check(verdict.rule==1 && verdict.through==35 && verdict.state==sales::SaleState::Conflict,"владелец конфликта не зависит от дубля");
+        check(sales::saleVerdict(rules,soldBelt(raw,30)).groupRule==0,"точный конфликт имеет приоритет");
+        check(sales::lowerRulesForSale(rules,sale)==1 && rules.decide(raw,35)==Keep,"снижение порога для группы");
+        check(sales::dropRulesForSale(rules,sale)==1 && rules.decide(raw,30)==Roll,"точное правило сохранено");
+        rules.rules.front().through=50;
+        check(rules.decide(raw,-1)==Roll && !sales::saleVerdict(rules,soldBelt(raw,-1)).valid,"неизвестный процент: разные требования к продаже и рероллу");
+        rules.rules.clear(); rules.toggle(7);
+        check(rules.decide(raw,50)==Roll && sales::saleVerdict(rules,sale).state==sales::SaleState::Conflict,"исключённый Legacy");
+        const pricing::Listing offers[]={{raw,42,1,"L","divine",150,true}};
+        for (auto expected:{normal,exact}) {
+            if (!expected) continue;
+            const auto f=pricing::filterFor(raw,42,expected->exact);
+            check(f==expected && pricing::tradeBody(*f)==pricing::tradeBody(*expected),"одинаковый запрос Trade");
+            check(pricing::lowest(*expected,"L",offers)==150,"цена предложения для той же группы");
+        }
+    }
+    auto legacyRule=sales::manualRule(35,{5,7,5,-1},3);
+    check(!Rules{}.matches({5,7,11,12},legacyRule) && Rules{}.matches(belt,legacyRule),
+          "неотсортированное правило не расширяет реролл на другие группы");
+    RollReceipt receipt;
+    check(!receipt.accept(1,1,belt,3,2,true,42) && !receipt.accept(2,1,{5,7,7,11},3,2,true,42) &&
+          receipt.accept(3,1,{5,7,7,11},3,2,true,42),"подтверждение реролла требует стабильных сырых слотов");
+}
+
+void testSaleLabel() {
+    using namespace sales;
+    const roller::Legacy belt{5,5,7,11};
+    std::vector sales{soldBelt({5,7,7,11},43)};
+    std::map<std::string,double> prices;
+    auto label=[&](roller::Result decision=roller::Keep) {
+        return saleLabel(sales,prices,belt,42,decision);
+    };
+    check(showOverlay(false,sales) && !showOverlay(false,{}) && showOverlay(true,{}),"история видна при отключённых рыночных ценах");
+    check(label()==SaleLabel{"+50/43%",110,255,140},"зелёная подпись: прибыль и процент продажи");
+    check(!label(roller::Roll) && !label(roller::Unknown),"нет подписи у Roll и Unknown");
+    sales[0].amount=100;
+    check(label()==SaleLabel{"+0/43%",255,255,255},"белая цена при нулевой прибыли");
+    sales[0].amount=90;
+    check(label()==SaleLabel{"-10/43%",255,110,110},"красная подпись убытка");
+    sales[0].base=0;
+    check(label()==SaleLabel{"—",255,255,255},"белый прочерк без базы");
+    prices={{"2026-01-01",80.75},{"2026-01-03",120}};
+    check(label()==SaleLabel{"+9.25/43%",110,255,140},"дробная прибыль по базе на дату продажи");
+    sales[0].currency="chaos";
+    check(!label(),"не показываем прибыль в другой валюте");
+    sales[0]=soldBelt({5,7,7,12},43);
+    check(!label(),"нет подписи для другого состава");
+    sales[0]=soldBelt({5,7,7,11},43);
+    sales[0].hasLegacy=false;
+    check(!label(),"не показываем нераспознанную продажу");
+    sales.clear();
+    check(!label(),"нет продаж — нет подписи");
+}
+
+void testRuleEditor() {
+    using namespace roller;
+    using Mode=RuleEditor::Mode;
+    const Legacy plain{Silver,Gold,7,2}, duplicate{Silver,Gold,7,7};
+    for (Mode mode:{Mode::Exact,Mode::Duplicate}) {
+        for (int count=2;count<=(mode==Mode::Exact?4:3);++count) {
+            RuleEditor editor;
+            auto rules=rulesWithoutExcluded();
+            for (int i=0;i<count;++i) editor.toggle(plain[i]);
+            editor.select(mode);
+            editor.through=35;
+            const auto draft=editor.draft();
+            const auto scenario=std::string(mode==Mode::Exact?"Точный ":"Дубль ")+std::to_string(count)+": ";
+            check(editor.active()==mode && draft.valid(),scenario+"доступный режим");
+            check(editor.preview(plain,draft) && editor.preview(duplicate,draft)==(mode==Mode::Duplicate),scenario+"предпросмотр состава");
+            check(editor.add(rules,123),scenario+"добавление из редактора");
+            if (rules.rules.empty()) continue;
+            check(keyOf(rules.rules.front())==keyOf(draft) && rules.rules.front().changed==123,scenario+"сохранён показанный состав и время");
+            check(rules.decide(plain,35)==Roll && rules.decide(plain,36)==Keep,scenario+"порог включительно");
+            check(editor.preview(plain,draft) && rules.decide(plain,45)==Keep,scenario+"предпросмотр не фильтрует по проценту");
+            check(rules.decide({Gold,Silver,3,4},30)==(count==2?Roll:Keep),scenario+"оба свободных слота");
+            check(rules.decide({Gold,Silver,7,4},30)==(count<=3?Roll:Keep),scenario+"один свободный слот");
+            check(rules.decide({Gold,7,2,4},30)==Keep && rules.decide({Silver,7,2,4},30)==Keep,scenario+"нужны и Silver, и Gold");
+            for (Legacy raw:{duplicate,Legacy{Gold,Gold,7,Silver},Legacy{Silver,Silver,7,Gold}})
+                check(rules.decide(raw,35)==(mode==Mode::Duplicate?Roll:Keep),scenario+"дубль любого Legacy");
+            check(!editor.draft().valid() && editor.through==35,scenario+"очистка выбора с сохранением порога");
+            editor.toggle(Gold); editor.toggle(Silver);
+            check(editor.active()==Mode::Exact,scenario+"после добавления выбран Точный");
+        }
+    }
+}
+
+void testEditorExclusions() {
+    using namespace roller;
+    RuleEditor editor;
+    Rules rules;
+    const Legacy plain{Silver,Gold,7,2}, duplicate{Gold,Gold,7,Silver};
+    editor.toggle(Silver); editor.toggle(Gold); editor.through=35;
+    check(editor.add(rules,123),"редактор: Точный Silver + Gold до 35%");
+    editor.toggle(7);
+    const auto draft=editor.draft();
+    check(editor.isExcluded(rules,Ruby) && !editor.isExcluded(rules,Gold),"Всегда исключать: редактор читает текущие правила");
+    check(editor.setExcluded(rules,Gold,true) && editor.isExcluded(rules,Gold),"Всегда исключать: включение Gold");
+    check(!editor.setExcluded(rules,Gold,true) && editor.isExcluded(rules,Gold),"повторная установка не снимает галочку");
+    check(rules.decide(plain,50)==Roll && rules.decide(duplicate,50)==Roll && rules.decide({Gold,1,2,3},25)==Roll,
+          "Gold исключается вне зависимости от порога, дублей и наличия Silver");
+    check(rules.decide({Silver,1,2,3},25)==Keep,"без Gold исключение не действует");
+    const auto sale=soldBelt(plain,50);
+    check(sales::saleVerdict(rules,sale).state==sales::SaleState::Conflict,"включение Gold создаёт конфликт продажи");
+    journal::LoadResult loaded;
+    std::string error;
+    check(journal::parse(journal::serialize(rules),loaded,error) && editor.isExcluded(loaded.rules,Gold),"галочка Gold восстанавливается из журнала");
+    check(editor.setExcluded(rules,Gold,false) && !editor.isExcluded(rules,Gold) && editor.isExcluded(rules,Ruby),"снятие Gold не затрагивает Ruby");
+    check(rules.decide(plain,35)==Roll && rules.decide(plain,36)==Keep && rules.decide(duplicate,35)==Keep,
+          "снятие Gold возвращает Точный Silver + Gold до 35% без дублей");
+    check(sales::saleVerdict(rules,sale).state==sales::SaleState::Protected,"снятие Gold убирает конфликт продажи");
+    check(editor.draft()==draft && rules.rules.size()==1,"исключения не меняют черновик и список комбинаций");
+}
+
+void testRuleEditorTransitions() {
+    using namespace roller;
+    using Mode=RuleEditor::Mode;
+    RuleEditor editor;
+    auto rules=rulesWithoutExcluded();
+    check(!editor.add(rules,1) && editor.through==30,"пустой редактор не добавляет правило");
+    editor.toggle(Silver);
+    check(!editor.add(rules,1) && !editor.available(Mode::Duplicate) && !editor.available(Mode::Exact),"для конструктора комбинаций одного Legacy недостаточно");
+    editor.toggle(Gold); editor.toggle(7); editor.select(Mode::Duplicate);
+    editor.toggle(2); editor.toggle(3);
+    check(!editor.picked(3) && !editor.available(Mode::Duplicate) && editor.draft().exact,"четвёртый Legacy оставляет только Точный, пятый недоступен");
+    editor.toggle(2);
+    check(editor.active()==Mode::Duplicate,"снятие четвёртого возвращает выбранный Дубль");
+    editor.toggle(7); editor.select(Mode::Exact);
+    editor.through=25;
+    check(editor.add(rules,10) && rules.decide({Silver,Gold,7,2},25)==Roll && rules.decide({Silver,Gold,7,2},26)==Keep,"нижний порог");
+    editor.toggle(Gold); editor.toggle(Silver); editor.through=50;
+    check(!editor.add(rules,20) && rules.rules.size()==1 && rules.rules.front().changed==10 && editor.picked(Gold) && editor.picked(Silver),"повтор в другом порядке не меняет правило и выбор");
+    editor.select(Mode::Duplicate);
+    check(editor.add(rules,30) && rules.rules.size()==2 && rules.decide({Gold,Gold,Silver,Silver},50)==Roll,"тот же состав в режиме Дубль и верхний порог");
+}
+
 int main() {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     try { testSalesCache(); testFirebase(); testSaveAccountRemove(); testRouteSwitching(); testTradeHeaders(); }
     catch (const winrt::hresult_error& e) { std::printf("HRESULT %08x %s\n",unsigned(e.code()),winrt::to_string(e.message()).c_str()); return 1; }
     catch (const std::exception& e) { std::printf("%s\n",e.what()); return 1; }
+    testRuleEditor();
+    testRuleEditorTransitions();
+    testEditorExclusions();
+    testMagebloodGroups();
+    testBestForGroup();
+    testGroupConsumers();
+    testSaleLabel();
     testGoldenDigest();
     testBeltTable();
     testDecideMatrix();
