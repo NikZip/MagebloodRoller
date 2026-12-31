@@ -20,35 +20,22 @@ struct SaleVerdict {
 };
 
 constexpr SaleVerdict saleVerdict(const roller::Rules& rules, const history::Sale& sale) {
-    const auto group=roller::groupOf(sale.legacy);
-    if (!sale.hasLegacy || !group || sale.effect<kv::kEffectMin || sale.effect>kv::kEffectMax) return {};
-    for (int id:sale.legacy)
-        if (rules.isExcluded(id)) return {SaleState::Conflict,true,-1,-1,0};
-    int gThrough=0,gRule=-1;
-    for (int i=0;i<int(rules.rules.size());++i) {
-        const auto& rule=rules.rules[i];
-        if (!rule.exact || !rules.matchesSale(sale.legacy,*group,rule)) continue;
-        if (rule.through>gThrough) { gThrough=rule.through; gRule=i; }
-    }
-    int cThrough=0,cRule=-1;
-    for (int i=0;i<int(rules.rules.size());++i) {
-        const auto& rule=rules.rules[i];
-        if (rule.exact || !rules.matchesSale(sale.legacy,*group,rule)) continue;
-        if (rule.through>cThrough) { cThrough=rule.through; cRule=i; }
-    }
+    const auto belt=sale.mageblood();
+    if (!belt || belt->effect<kv::kEffectMin || belt->effect>kv::kEffectMax) return {};
+    const auto eval=rules.evaluate(*belt,sale.legacy);
     SaleVerdict result;
     result.valid=true;
-    result.through=(std::max)(gThrough,cThrough);
-    result.groupThrough=gThrough;
-    if (gThrough>=sale.effect) { result.state=SaleState::Conflict; result.groupRule=gRule; return result; }
-    if (cThrough>=sale.effect) { result.state=SaleState::Conflict; result.rule=cRule; return result; }
-    if (result.through>0) {
+    result.through=eval.through();
+    result.groupThrough=eval.groupThrough;
+    if (eval.decision==roller::Roll) {
+        result.state=SaleState::Conflict;
+        if (eval.groupThrough>=belt->effect) result.groupRule=eval.groupRule;
+        else if (!eval.excluded) result.rule=eval.rule;
+    } else if (result.through>0) {
         result.state=SaleState::Protected;
-        result.rule=cThrough>0?cRule:-1;
-        result.groupRule=(gThrough>=cThrough&&gThrough>0)?gRule:-1;
-        return result;
+        result.rule=eval.rule;
+        if (eval.groupThrough>=eval.ruleThrough) result.groupRule=eval.groupRule;
     }
-    result.state=SaleState::None;
     return result;
 }
 
@@ -99,7 +86,7 @@ constexpr int lowerRulesForSale(roller::Rules& rules, const history::Sale& sale)
     const auto group=roller::groupOf(sale.legacy);   // валидность гарантирована saleVerdict
     int changed=0;
     for (auto& rule:rules.rules)
-        if (!rule.exact && rules.containsAll(sale.legacy,group->duplicates,rule) && rule.through>=sale.effect) {
+        if (!rule.exact && rules.matchesSale(sale.legacy,*group,rule) && rule.through>=sale.effect) {
             rule.through=newThrough; ++changed;
         }
     return changed;
@@ -111,7 +98,7 @@ constexpr int dropRulesForSale(roller::Rules& rules, const history::Sale& sale) 
     int removed=0;
     const auto group=roller::groupOf(sale.legacy);   // валидность гарантирована saleVerdict
     for (auto it=rules.rules.begin();it!=rules.rules.end();) {
-        if (!it->exact && rules.containsAll(sale.legacy,group->duplicates,*it)) { it=rules.rules.erase(it); ++removed; }
+        if (!it->exact && rules.matchesSale(sale.legacy,*group,*it)) { it=rules.rules.erase(it); ++removed; }
         else ++it;
     }
     return removed;

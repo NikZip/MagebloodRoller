@@ -31,6 +31,9 @@ struct Sale {
     std::string currency;
     double base=0;
     std::string owner;   // uid владельца продажи из Firebase; пусто — «без аккаунта»
+    constexpr std::optional<roller::Mageblood> mageblood() const {
+        return hasLegacy?roller::makeMageblood(legacy,effect):std::nullopt;
+    }
     constexpr bool operator==(const Sale&) const=default;
 };
 
@@ -401,13 +404,14 @@ inline Result fetch(const std::string& essid,const std::string& cf,const std::st
 }
 
 inline const Sale* bestFor(const std::vector<Sale>& sales,const roller::Legacy& values,int effect) {
-    auto key=roller::combination(values);
-    auto duplicates=roller::groupOf(values) && roller::groupOf(values)->duplicates>0;
+    const auto belt=roller::makeMageblood(values,effect);
+    if (!belt) return nullptr;
     const Sale* best=nullptr;
     int bestGap=0;
     for (const auto& sale:sales) {
-        if (!sale.hasLegacy || roller::combination(sale.legacy)!=key) continue;
-        if (duplicates) {
+        const auto sold=sale.mageblood();
+        if (!sold || sold->group!=belt->group) continue;
+        if (belt->group.duplicates) {
             if (sale.effect<0) continue;
             auto gap=std::abs(sale.effect-effect);
             if (!best || gap<bestGap || (gap==bestGap && sale.time>best->time)) { best=&sale; bestGap=gap; }

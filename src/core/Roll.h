@@ -1,42 +1,11 @@
 #pragma once
 #include "core/Constants.h"
-#include <algorithm>
-#include <array>
-#include <optional>
-#include <string_view>
+#include "core/Mageblood.h"
 #include <vector>
 
 namespace roller {
-using Legacy = std::array<int,4>;
 enum Result { Unknown, Keep, Roll };
 enum Source { Bag, Stash, Both };
-struct LegacyName { int id; std::string_view name; };
-inline constexpr LegacyName knownLegacy[]={
-    {9,"Ruby"},{10,"Sapphire"},{14,"Topaz"},{3,"Bismuth"},{5,"Gold"},{13,"Sulphur"},
-    {7,"Jade"},{1,"Amethyst"},{2,"Basalt"},{4,"Diamond"},{6,"Granite"},{8,"Quicksilver"},
-    {11,"Silver"},{12,"Stibnite"}};
-constexpr std::string_view nameOf(int id) {
-    for (auto entry:knownLegacy) if (entry.id==id) return entry.name;
-    return {};
-}
-constexpr Legacy combination(const Legacy& values) {
-    auto result=values;
-    std::sort(result.begin(),result.end());
-    return result;
-}
-struct Group {
-    Legacy ids;
-    int duplicates;
-    constexpr bool operator==(const Group&) const=default;
-};
-constexpr std::optional<Group> groupOf(Legacy values) {
-    for (int id:values) if (id<0 || id>65535) return std::nullopt;
-    values=combination(values);
-    const auto end=std::unique(values.begin(),values.end());
-    const int duplicates=int(values.end()-end);
-    std::fill(end,values.end(),-1);
-    return Group{values,duplicates};
-}
 // Одно правило на две роли: exact=true — «этот облик пояса рероллить до N%» (кнопка «Исключать» в рюкзаке),
 // exact=false — «пояс содержит эти Legacy» (конструктор ручных правил, повторы id требуют нескольких слотов).
 struct Rule {
@@ -120,6 +89,13 @@ inline void orderRules(const std::vector<Rule>& rules,const std::vector<int>& co
     // каждый кадр. constexpr-ограничений у этой функции нет, поэтому std::sort допустим.
     std::sort(out.begin(),out.end(),before);
 }
+struct Evaluation {
+    Result decision=Unknown;
+    int groupRule=-1,rule=-1;
+    int groupThrough=0,ruleThrough=0;
+    bool excluded=false;
+    constexpr int through() const { return (std::max)(groupThrough,ruleThrough); }
+};
 struct Rules {
     std::vector<int> excluded{9,10,14};
     std::vector<Rule> rules;
@@ -158,23 +134,41 @@ struct Rules {
         if (!group) return false;
         return matchesSale(values,*group,rule);
     }
-    // Один вход на пояс: группа уже посчитана вызывающим.
     constexpr bool matchesSale(const Legacy& values,const Group& group,const Rule& rule) const {
+        if (rule.exact) return matchesGroup(group,rule);
         if (!rule.valid()) return false;
-        return rule.exact?matchesGroup(group,rule):containsAll(values,group.duplicates,rule);
+        // У правил из конструктора ID строго возрастают. Для остальных сохраняем проверку слотов.
+        for (int i=1;i<rule.size;++i)
+            if (rule.ids[i]<=rule.ids[i-1]) return containsAll(values,group.duplicates,rule);
+        return containsAll(group.ids,group.duplicates,rule);
+    }
+    constexpr Evaluation evaluate(const Mageblood& belt,const Legacy& raw) const {
+        Evaluation result;
+        for (int id:belt.group.ids) {
+            if (id<0) break;
+            if (isExcluded(id)) {
+                result.excluded=true;
+                result.decision=Roll;
+                return result;
+            }
+        }
+        for (int i=0;i<int(rules.size());++i) {
+            const auto& rule=rules[i];
+            auto& threshold=rule.exact?result.groupThrough:result.ruleThrough;
+            if (rule.through<=threshold || !matchesSale(raw,belt.group,rule)) continue;
+            threshold=rule.through;
+            (rule.exact?result.groupRule:result.rule)=i;
+        }
+        const int through=result.through();
+        if (!through) result.decision=Keep;
+        else if (through==kv::kEffectMax) result.decision=Roll;
+        else if (belt.effect>=kv::kEffectMin && belt.effect<=kv::kEffectMax)
+            result.decision=belt.effect<=through?Roll:Keep;
+        return result;
     }
     constexpr Result decide(const Legacy& values,int effect=-1) const {
-        const auto group=groupOf(values);
-        if (!group) return Unknown;
-        for (int id:excluded)
-            if (std::find(values.begin(),values.end(),id)!=values.end()) return Roll;
-        int through=0;
-        for (const auto& rule:rules)
-            if (rule.exact?matchesGroup(*group,rule):matchesSale(values,*group,rule)) through=(std::max)(through,rule.through);
-        if (!through) return Keep;
-        if (through==kv::kEffectMax) return Roll;
-        if (effect<kv::kEffectMin || effect>kv::kEffectMax) return Unknown;
-        return effect<=through?Roll:Keep;
+        const auto belt=makeMageblood(values,effect);
+        return belt?evaluate(*belt,values).decision:Unknown;
     }
     constexpr bool addRule(const std::vector<int>& input,int through=kv::kEffectMax,bool exact=false,bool noDup=false) {
         if (through<kv::kEffectMin || through>kv::kEffectMax) return false;
